@@ -10,7 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout builder files
@@ -28,37 +28,54 @@ jobs:
           packages: platform-tools
 
       - name: Install Android SDK packages
+        shell: bash
         run: |
+          set -euxo pipefail
+          # API 37 is published as Android 37.0, not android-37.
+          sdkmanager --list | grep -E 'platforms;android-37\.0|build-tools;37\.0\.0|ndk;30\.0\.14904198' || true
           sdkmanager --install \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;37.0.0" \
             "ndk;30.0.14904198"
+          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          test -d "$ANDROID_HOME/build-tools/37.0.0"
+          test -f "$ANDROID_HOME/ndk/30.0.14904198/source.properties"
 
       - name: Extract payment-only builder
+        shell: bash
         run: |
+          set -euxo pipefail
           test -f WeKite-PaymentOnly-Builder.zip
           unzip -o WeKite-PaymentOnly-Builder.zip -d builder
           test -f builder/scripts/prepare-payment-only.py
 
       - name: Clone pinned WeKite source
+        shell: bash
         run: |
+          set -euxo pipefail
           git clone --filter=blob:none --no-checkout https://github.com/SymonChu/WeKite.git upstream
           git -C upstream fetch --depth 1 origin 19bffe4c98c8ccd966de47a4ebd059dc2a6286d8
           git -C upstream checkout --detach 19bffe4c98c8ccd966de47a4ebd059dc2a6286d8
           git -C upstream submodule update --init --recursive
 
       - name: Apply payment-only source patch
+        shell: bash
         run: |
+          set -euxo pipefail
           python3 builder/scripts/prepare-payment-only.py upstream
 
       - name: Build standard and legacy LSPosed APKs
         working-directory: upstream
+        shell: bash
         run: |
+          set -euxo pipefail
           chmod +x gradlew
           ./gradlew --no-daemon :app:assembleStandardRelease :app:assembleLegacyRelease
 
       - name: Collect APK files
+        shell: bash
         run: |
+          set -euxo pipefail
           mkdir -p dist
           find upstream/app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' -exec cp {} dist/ \;
           test -n "$(find dist -maxdepth 1 -name '*.apk' -print -quit)"
