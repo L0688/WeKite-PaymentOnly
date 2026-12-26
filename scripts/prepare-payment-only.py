@@ -72,10 +72,6 @@ PRESERVED_MARKERS = (
         "intent.getStringExtra(BuildConfig.TAG).isNullOrEmpty()",
     ),
     (
-        "app/src/main/java/com/github/wekite/loader/utils/ActivityProxy.kt",
-        "BuildConfig::class.java.name.substringBeforeLast('.')",
-    ),
-    (
         "app/src/main/java/com/github/wekite/loader/startup/StartupAgent.kt",
         "WeLauncher.init(application)",
     ),
@@ -205,11 +201,6 @@ def main() -> None:
     app_gradle = root / "app/build.gradle.kts"
     replace_once(
         app_gradle,
-        '        applicationId = libs.versions.namespace.get()',
-        '        applicationId = "com.github.wekite.paymentonly"',
-    )
-    replace_once(
-        app_gradle,
         '        buildConfigField("String", "TAG", "\\"WeKite\\"")',
         '        buildConfigField("String", "TAG", "\\"WeKite-PaymentOnly\\"")',
     )
@@ -217,25 +208,6 @@ def main() -> None:
         app_gradle,
         '    arg("room.generateKotlin", "true")',
         '    arg("room.generateKotlin", "true")\n    arg("wekite.featureCategory", "红包与支付")',
-    )
-
-    # applicationId 改为独立包名后，ActivityProxy 必须按源码 namespace（BuildConfig
-    # 所在包）识别模块 Activity；继续用 PackageNames.MODULE（=applicationId）会匹配
-    # 不到 com.github.wekite.activity.settings.SettingsActivity，导致只拉起微信、
-    # 不弹设置页。
-    activity_proxy = (
-        root
-        / "app/src/main/java/com/github/wekite/loader/utils/ActivityProxy.kt"
-    )
-    replace_once(
-        activity_proxy,
-        "import com.github.wekite.constants.PackageNames\n",
-        "import com.github.wekite.BuildConfig\nimport com.github.wekite.constants.PackageNames\n",
-    )
-    replace_once(
-        activity_proxy,
-        "className?.startsWith(PackageNames.MODULE) == true &&",
-        "className?.startsWith(\"${BuildConfig::class.java.name.substringBeforeLast('.')}.\") == true &&",
     )
 
     # MainActivity 用 String extra "1" 标记设置入口。原 getBooleanExtra 在类型
@@ -275,21 +247,13 @@ def main() -> None:
             )
 
     settings = root / "app/src/main/java/com/github/wekite/activity/settings/SettingsActivity.kt"
-    old_categories = '''val FEATURE_CATEGORIES = listOf(
-    "聊天" to MaterialSymbols.Outlined.Chat,
-    "联系人与群组" to MaterialSymbols.Outlined.Contacts,
-    "红包与支付" to MaterialSymbols.Outlined.Payments,
-    "朋友圈" to MaterialSymbols.Outlined.Camera,
-    "音视频通话" to MaterialSymbols.Outlined.Call,
-    "界面美化" to MaterialSymbols.Outlined.Imagesearch_roller,
-    "公众号" to MaterialSymbols.Outlined.Newspaper,
-    "小程序" to MaterialSymbols.Outlined.Package_2,
-    "系统与隐私" to MaterialSymbols.Outlined.Wand_stars,
-)'''
-    new_categories = '''val FEATURE_CATEGORIES = listOf(
-    "红包与支付" to MaterialSymbols.Outlined.Payments,
-)'''
-    replace_once(settings, old_categories, new_categories)
+    settings_source = settings.read_text(encoding="utf-8")
+    if '"红包与支付" to' not in settings_source:
+        replace_once(
+            settings,
+            "val FEATURE_CATEGORIES = listOf(\n",
+            'val FEATURE_CATEGORIES = listOf(\n    "红包与支付" to MaterialSymbols.Outlined.Payments,\n',
+        )
 
     strings = root / "app/src/main/res/values/strings.xml"
     replace_once(
@@ -310,7 +274,7 @@ def main() -> None:
     print("Payment-only patch applied.")
     print(f"Feature category: {CATEGORY}")
     print("Payment source/settings files verified: " + ", ".join(sorted(EXPECTED_PAYMENT_FILES)))
-    print("Application ID: com.github.wekite.paymentonly")
+    print("Application ID: com.github.wekite (upstream default)")
     print("Module entry points preserved: " + ", ".join(PRESERVED_ENTRY_FILES))
     print("Shared upstream APIs and runtime are retained for feature compatibility.")
 
