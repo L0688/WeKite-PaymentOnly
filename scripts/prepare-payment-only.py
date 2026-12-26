@@ -35,8 +35,12 @@ PRESERVED_ENTRY_FILES = (
     "app/src/main/java/com/github/wekite/activity/settings/FeaturesPager.kt",
     "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
     "app/src/main/java/com/github/wekite/features/api/ui/WeStartActivityApi.kt",
+    "app/src/main/java/com/github/wekite/loader/utils/ActivityProxy.kt",
     "app/src/main/java/com/github/wekite/loader/entry/common/ModuleLoader.kt",
     "app/src/main/java/com/github/wekite/loader/startup/StartupAgent.kt",
+    "app/src/main/java/com/github/wekite/loader/startup/WeLauncher.kt",
+    "app/src/main/java/com/github/wekite/dexkit/cache/DexCacheManager.kt",
+    "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
 )
 
 # Entry markers that must still exist after patching. Missing markers mean the
@@ -61,6 +65,26 @@ PRESERVED_MARKERS = (
     (
         "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
         "Intent(context, SettingsActivity::class.java)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/ui/WeStartActivityApi.kt",
+        "intent.getStringExtra(BuildConfig.TAG).isNullOrEmpty()",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/loader/utils/ActivityProxy.kt",
+        "BuildConfig::class.java.name.substringBeforeLast('.')",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/loader/startup/StartupAgent.kt",
+        "WeLauncher.init(application)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/loader/startup/WeLauncher.kt",
+        "DexCacheManager.init(",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
+        "DexCacheManager.saveItemCache(item)",
     ),
     (
         "app/src/main/AndroidManifest.xml",
@@ -144,6 +168,9 @@ def main() -> None:
         // entry point depend on them. If no payment feature is registered, the generated
         // list is still non-empty because the API features remain, so settings pages
         // keep rendering instead of hitting an empty-registry early return.
+        // DEX cache/update plumbing (DexCacheManager, WeLauncher, StartupAgent, DexResolver)
+        // is not @Feature-annotated; the only IResolveDex feature, WeSettingsInjector, is
+        // already in category "API", so no extra category needs to be preserved.
         val requestedCategory = options["wekite.featureCategory"]?.takeIf { it.isNotBlank() }
         val alwaysIncludedCategories = setOf("API")
         val symbols = if (requestedCategory == null) {
@@ -181,6 +208,38 @@ def main() -> None:
         app_gradle,
         '    arg("room.generateKotlin", "true")',
         '    arg("room.generateKotlin", "true")\n    arg("wekite.featureCategory", "红包与支付")',
+    )
+
+    # applicationId 改为独立包名后，ActivityProxy 必须按源码 namespace（BuildConfig
+    # 所在包）识别模块 Activity；继续用 PackageNames.MODULE（=applicationId）会匹配
+    # 不到 com.github.wekite.activity.settings.SettingsActivity，导致只拉起微信、
+    # 不弹设置页。
+    activity_proxy = (
+        root
+        / "app/src/main/java/com/github/wekite/loader/utils/ActivityProxy.kt"
+    )
+    replace_once(
+        activity_proxy,
+        "import com.github.wekite.constants.PackageNames\n",
+        "import com.github.wekite.BuildConfig\nimport com.github.wekite.constants.PackageNames\n",
+    )
+    replace_once(
+        activity_proxy,
+        "className?.startsWith(PackageNames.MODULE) == true &&",
+        "className?.startsWith(\"${BuildConfig::class.java.name.substringBeforeLast('.')}.\") == true &&",
+    )
+
+    # MainActivity 用 String extra "1" 标记设置入口。原 getBooleanExtra 在类型
+    # 不匹配时退化为 false，监听器不会被跳过；改为与 WeSettingsInjector 一致的
+    # String 读取。
+    we_start_activity_api = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/ui/WeStartActivityApi.kt"
+    )
+    replace_once(
+        we_start_activity_api,
+        "        if (intent.getBooleanExtra(BuildConfig.TAG, false)) {",
+        "        if (!intent.getStringExtra(BuildConfig.TAG).isNullOrEmpty()) {",
     )
 
     settings = root / "app/src/main/java/com/github/wekite/activity/settings/SettingsActivity.kt"
