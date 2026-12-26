@@ -303,7 +303,7 @@ import com.github.wekite.utils.HostInfo
 object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
-    private const val MENU_ITEM_ID = 0x574B4554
+    private const val MENU_ITEM_ID = 0x1000
     private const val ICON_SIZE = 48
 
     override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
