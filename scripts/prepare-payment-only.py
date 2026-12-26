@@ -42,6 +42,7 @@ PRESERVED_ENTRY_FILES = (
     "app/src/main/java/com/github/wekite/dexkit/cache/DexCacheManager.kt",
     "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
     "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
+    "app/src/main/java/com/github/wekite/features/items/system/WeHomeScreenModuleSettingsEntry.kt",
 )
 
 # Entry markers that must still exist after patching. Missing markers mean the
@@ -90,6 +91,10 @@ PRESERVED_MARKERS = (
     (
         "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
         "MMKV.initialize(",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/items/system/WeHomeScreenModuleSettingsEntry.kt",
+        "WeHomeScreenPopupMenuApi.addProvider(this)",
     ),
     (
         "app/src/main/AndroidManifest.xml",
@@ -260,6 +265,66 @@ def main() -> None:
         strings,
         "<string name=\"app_description\">WeChat, now with superpowers</string>",
         "<string name=\"app_description\">WeKite 红包与支付独立模块</string>",
+    )
+
+    # Generate a home-screen "模块设置" menu entry so the payment-only build can
+    # reach module settings from WeChat's home screen popup menu. It is an
+    # ApiFeature (categories = ["API"]) so it is always registered (no extra
+    # category needed) and does not pull in any non-payment feature. The provider
+    # uses the existing WeHomeScreenPopupMenuApi; onClick opens SettingsActivity.
+    home_menu_entry = (
+        root
+        / "app/src/main/java/com/github/wekite/features/items/system/WeHomeScreenModuleSettingsEntry.kt"
+    )
+    home_menu_entry.write_text(
+        '''package com.github.wekite.features.items.system
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import com.github.wekite.activity.settings.SettingsActivity
+import com.github.wekite.features.api.ui.WeHomeScreenPopupMenuApi
+import com.github.wekite.features.core.ApiFeature
+import com.github.wekite.features.core.Feature
+import com.github.wekite.utils.HostInfo
+import com.github.wekite.utils.HookParam
+
+@Feature(
+    name = "首页菜单模块设置入口",
+    categories = ["API"],
+    description = "在微信首页右上角菜单添加模块设置入口"
+)
+object WeHomeScreenModuleSettingsEntry : ApiFeature(),
+    WeHomeScreenPopupMenuApi.IMenuItemsProvider {
+
+    private const val MENU_ITEM_ID = 0x574B4554
+
+    override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
+        listOf(
+            WeHomeScreenPopupMenuApi.MenuItem(
+                id = MENU_ITEM_ID,
+                text = "模块设置",
+                drawable = ColorDrawable(Color.TRANSPARENT),
+                onClick = {
+                    val context = HostInfo.application
+                    val intent = Intent(context, SettingsActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
+            )
+        )
+
+    override fun onEnable() {
+        WeHomeScreenPopupMenuApi.addProvider(this)
+    }
+
+    override fun onDisable() {
+        WeHomeScreenPopupMenuApi.removeProvider(this)
+    }
+}
+''',
+        encoding="utf-8",
     )
 
     # Fail loudly if any of the patched edits above damaged the module-settings
