@@ -303,7 +303,7 @@ import com.github.wekite.utils.HostInfo
 object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
-    private const val MENU_ITEM_ID = 0x1000
+    private const val MENU_ITEM_ID = 0x574B4554
     private const val ICON_SIZE = 48
 
     override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
@@ -378,6 +378,79 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
 }
 ''',
         encoding="utf-8",
+    )
+
+    # Patch WeHomeScreenPopupMenuApi: after getView returns the row view, if the
+    # row belongs to one of our items, set our white icon directly on its
+    # ImageView. This avoids relying on the transient ImageView.setImageResource
+    # hook and on the (fake, possibly negative) resId, so the icon shows even when
+    # the host skips setImageResource for our row.
+    popup_menu_api = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/ui/WeHomeScreenPopupMenuApi.kt"
+    )
+    replace_once(
+        popup_menu_api,
+        "import android.widget.ImageView\nimport androidx.collection.mutableIntObjectMapOf",
+        "import android.view.View\nimport android.view.ViewGroup\nimport android.widget.ImageView\n"
+        "import android.widget.TextView\nimport androidx.collection.mutableIntObjectMapOf",
+    )
+    replace_once(
+        popup_menu_api,
+        "    private val fakeResIdToResMap = mutableIntObjectMapOf<Drawable>()\n",
+        "    private val fakeResIdToResMap = mutableIntObjectMapOf<Drawable>()\n"
+        "    private val textToResMap = mutableMapOf<String, Drawable>()\n",
+    )
+    replace_once(
+        popup_menu_api,
+        "                        fakeResIdToResMap[item.fakeResId] = item.drawable\n",
+        "                        fakeResIdToResMap[item.fakeResId] = item.drawable\n"
+        "                        textToResMap[item.text] = item.drawable\n",
+    )
+    replace_once(
+        popup_menu_api,
+        "        getView.hookAfter {\n            unhook?.unhook()\n            unhook = null\n        }\n",
+        "        getView.hookAfter {\n"
+        "            unhook?.unhook()\n"
+        "            unhook = null\n"
+        "            val rowView = result as? View ?: return@hookAfter\n"
+        "            applyItemDrawableToRow(rowView)\n"
+        "        }\n",
+    )
+    replace_once(
+        popup_menu_api,
+        "    override fun onEnable() {\n",
+        "    private fun applyItemDrawableToRow(rowView: View) {\n"
+        "        val drawable = findRowDrawable(rowView) ?: return\n"
+        "        val imageView = findFirstImageView(rowView) ?: return\n"
+        "        imageView.setImageDrawable(drawable)\n"
+        "        imageView.visibility = View.VISIBLE\n"
+        "    }\n\n"
+        "    private fun findRowDrawable(rowView: View): Drawable? {\n"
+        "        val texts = mutableListOf<String>()\n"
+        "        collectTexts(rowView, texts)\n"
+        "        for (text in texts) {\n"
+        "            textToResMap[text]?.let { return it }\n"
+        "        }\n"
+        "        return null\n"
+        "    }\n\n"
+        "    private fun collectTexts(view: View, out: MutableList<String>) {\n"
+        "        if (view is TextView) {\n"
+        "            view.text?.toString()?.let { out.add(it) }\n"
+        "        } else if (view is ViewGroup) {\n"
+        "            for (i in 0 until view.childCount) collectTexts(view.getChildAt(i), out)\n"
+        "        }\n"
+        "    }\n\n"
+        "    private fun findFirstImageView(view: View): ImageView? {\n"
+        "        if (view is ImageView) return view\n"
+        "        if (view is ViewGroup) {\n"
+        "            for (i in 0 until view.childCount) {\n"
+        "                findFirstImageView(view.getChildAt(i))?.let { return it }\n"
+        "            }\n"
+        "        }\n"
+        "        return null\n"
+        "    }\n\n"
+        "    override fun onEnable() {\n",
     )
 
     # Fail loudly if any of the patched edits above damaged the module-settings
