@@ -23,7 +23,7 @@ The category has five registered features: automatic red-packet opening, automat
 - Filters the KSP-generated feature registry to the exact category `红包与支付`, while always keeping the `API` category so shared services (e.g. `WeSettingsInjector`, `WeChatInputBarApi`) stay registered and the module settings entry inside WeChat keeps working.
 - Keeps the payment feature implementations unchanged.
 - Keeps supporting database/message/network/contact APIs, LSPosed entry points, Gradle modules, and submodules required by those features.
-- Keeps the upstream default application ID `com.github.wekite`; only the visible app name (`WeKite 红包与支付`) and `BuildConfig.TAG` (`WeKite-PaymentOnly`) distinguish the payment-only build.
+- Keeps the upstream default application ID `com.github.wekite` and the upstream `BuildConfig.TAG` (`WeKite`) unchanged; only the visible app name (`WeKite 红包与支付`) distinguishes the payment-only build.
 - Keeps the upstream module settings category list and adds `红包与支付` if it is missing.
 - Verifies module entry points (`MainActivity`, `SettingsActivity`, `HomePager`, `FeaturesPager`, `WeSettingsInjector`, `TransparentActivity`, `WeStartActivityApi`, `ActivityProxy`, `ModuleLoader`, `StartupAgent`, `WeLauncher`, `DexCacheManager`, `DexResolver`, `ModuleApplication`, `AndroidManifest.xml`) are intact after patching.
 

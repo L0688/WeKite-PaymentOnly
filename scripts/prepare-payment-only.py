@@ -201,11 +201,6 @@ def main() -> None:
     app_gradle = root / "app/build.gradle.kts"
     replace_once(
         app_gradle,
-        '        buildConfigField("String", "TAG", "\\"WeKite\\"")',
-        '        buildConfigField("String", "TAG", "\\"WeKite-PaymentOnly\\"")',
-    )
-    replace_once(
-        app_gradle,
         '    arg("room.generateKotlin", "true")',
         '    arg("room.generateKotlin", "true")\n    arg("wekite.featureCategory", "红包与支付")',
     )
