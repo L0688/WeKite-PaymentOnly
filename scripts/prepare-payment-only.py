@@ -41,6 +41,7 @@ PRESERVED_ENTRY_FILES = (
     "app/src/main/java/com/github/wekite/loader/startup/WeLauncher.kt",
     "app/src/main/java/com/github/wekite/dexkit/cache/DexCacheManager.kt",
     "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
+    "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
 )
 
 # Entry markers that must still exist after patching. Missing markers mean the
@@ -85,6 +86,14 @@ PRESERVED_MARKERS = (
     (
         "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
         "DexCacheManager.saveItemCache(item)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
+        "HostInfo.init(this)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
+        "MMKV.initialize(",
     ),
     (
         "app/src/main/AndroidManifest.xml",
@@ -241,6 +250,29 @@ def main() -> None:
         "        if (intent.getBooleanExtra(BuildConfig.TAG, false)) {",
         "        if (!intent.getStringExtra(BuildConfig.TAG).isNullOrEmpty()) {",
     )
+
+    # The module process (settings app launched from the launcher) never runs
+    # WeLauncher/StartupAgent, so it must initialize MMKV in ModuleApplication.
+    # Upstream does this via NativeLoader.initModuleProcess -> MMKV.initialize;
+    # fall back to an explicit initialize if a revision stops doing so.
+    module_application = (
+        root
+        / "app/src/main/java/com/github/wekite/application/ModuleApplication.kt"
+    )
+    module_app_source = module_application.read_text(encoding="utf-8")
+    if "MMKV.initialize(" not in module_app_source:
+        if "NativeLoader.initModuleProcess(" in module_app_source:
+            replace_once(
+                module_application,
+                "NativeLoader.initModuleProcess(this)",
+                "NativeLoader.initModuleProcess(this)\n        com.tencent.mmkv.MMKV.initialize(this)",
+            )
+        else:
+            replace_once(
+                module_application,
+                "        HostInfo.init(this)\n",
+                "        HostInfo.init(this)\n        com.tencent.mmkv.MMKV.initialize(this)\n",
+            )
 
     settings = root / "app/src/main/java/com/github/wekite/activity/settings/SettingsActivity.kt"
     old_categories = '''val FEATURE_CATEGORIES = listOf(
