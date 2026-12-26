@@ -28,6 +28,25 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Set up Rust (Android targets)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Install native build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev gcc-multilib
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: upstream -> target
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -73,6 +92,17 @@ jobs:
           set -euxo pipefail
           python3 scripts/prepare-payment-only.py upstream
 
+      - name: Build native library (libwekit_native.so)
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cargo xtask configure
+          cargo xtask build --native-only
+          test -f app/src/main/jniLibs/arm64-v8a/libwekit_native.so
+          test -f app/src/main/jniLibs/armeabi-v7a/libwekit_native.so
+          ls -la app/src/main/jniLibs/*/
+
       - name: Build standard and legacy LSPosed APKs
         working-directory: upstream
         shell: bash
@@ -89,6 +119,17 @@ jobs:
           find upstream/app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' -exec cp {} dist/ \;
           test -n "$(find dist -maxdepth 1 -name '*.apk' -print -quit)"
           sha256sum dist/*.apk > dist/SHA256SUMS.txt
+
+      - name: Verify native library is packaged in APKs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for apk in dist/*.apk; do
+            unzip -l "$apk" | grep -q 'lib/arm64-v8a/libwekit_native\.so' \
+              || { echo "Missing lib/arm64-v8a/libwekit_native.so in $apk"; exit 1; }
+            unzip -l "$apk" | grep -q 'lib/armeabi-v7a/libwekit_native\.so' \
+              || { echo "Missing lib/armeabi-v7a/libwekit_native.so in $apk"; exit 1; }
+          done
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
