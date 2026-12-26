@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Prepare the pinned WeKite source as a payment-category-only LSPosed module.
+
+This keeps upstream payment feature implementations and shared runtime APIs intact.
+The KSP-generated feature registry is filtered to the exact category "红包与支付";
+non-payment features are therefore not registered or exposed in module settings.
+
+Module entry points (MainActivity, SettingsActivity, HomePager, FeaturesPager,
+WeSettingsInjector, TransparentActivity, WeStartActivityApi, ModuleLoader,
+StartupAgent, AndroidManifest entry activities) are never removed or rewritten,
+so "打开模块设置" keeps working even when the payment feature list is empty.
+"""
+from pathlib import Path
+import sys
+
+CATEGORY = "红包与支付"
+EXPECTED_PAYMENT_FILES = {
+    "AllowPrivateChatReceiveOutgoingRedPackets.kt",
+    "AutoAcceptTransfers.kt",
+    "AutoOpenRedPackets.kt",
+    "DisplayRedPacketDetails.kt",
+    "OpenHistoryRedPackets.kt",
+    "RedPacketSettings.kt",
+    "TransferSettings.kt",
+}
+
+# These files/entry points must remain untouched by the payment-only trimming.
+# They are only checked for presence — the script must never delete or rewrite them.
+PRESERVED_ENTRY_FILES = (
+    "app/src/main/AndroidManifest.xml",
+    "app/src/main/java/com/github/wekite/activity/MainActivity.kt",
+    "app/src/main/java/com/github/wekite/activity/TransparentActivity.kt",
+    "app/src/main/java/com/github/wekite/activity/settings/SettingsActivity.kt",
+    "app/src/main/java/com/github/wekite/activity/settings/HomePager.kt",
+    "app/src/main/java/com/github/wekite/activity/settings/FeaturesPager.kt",
+    "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
+    "app/src/main/java/com/github/wekite/features/api/ui/WeStartActivityApi.kt",
+    "app/src/main/java/com/github/wekite/loader/entry/common/ModuleLoader.kt",
+    "app/src/main/java/com/github/wekite/loader/startup/StartupAgent.kt",
+)
+
+# Entry markers that must still exist after patching. Missing markers mean the
+# payment-only trimming broke the module-settings launch path.
+PRESERVED_MARKERS = (
+    (
+        "app/src/main/java/com/github/wekite/activity/MainActivity.kt",
+        "打开模块设置",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/activity/MainActivity.kt",
+        "putExtra(BuildConfig.TAG, \"1\")",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
+        "intent.getStringExtra(BuildConfig.TAG)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
+        "openSettingsDialog(activity)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt",
+        "Intent(context, SettingsActivity::class.java)",
+    ),
+    (
+        "app/src/main/AndroidManifest.xml",
+        ".activity.settings.SettingsActivity",
+    ),
+)
+
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    source = path.read_text(encoding="utf-8")
+    occurrences = source.count(old)
+    if occurrences != 1:
+        raise SystemExit(
+            f"Patch guard failed for {path}: expected exactly one match, found {occurrences}. "
+            "The upstream source may differ from the pinned revision."
+        )
+    path.write_text(source.replace(old, new, 1), encoding="utf-8")
+
+
+def verify_entry_points_intact(root: Path) -> None:
+    for relative in PRESERVED_ENTRY_FILES:
+        path = root / relative
+        if not path.is_file():
+            raise SystemExit(
+                f"Payment-only patch broke module entry points: missing {relative}. "
+                "Module settings would no longer be reachable."
+            )
+    for relative, marker in PRESERVED_MARKERS:
+        source = (root / relative).read_text(encoding="utf-8")
+        if marker not in source:
+            raise SystemExit(
+                f"Payment-only patch broke module entry points: {relative} no longer "
+                f"contains {marker!r}. Module settings would no longer be reachable."
+            )
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: prepare-payment-only.py <path-to-WeKite-checkout>")
+
+    root = Path(sys.argv[1]).resolve()
+    if not (root / "settings.gradle.kts").is_file():
+        raise SystemExit(f"Not a WeKite checkout: {root}")
+
+    payment_dir = root / "app/src/main/java/com/github/wekite/features/items/payment"
+    found = {path.name for path in payment_dir.glob("*.kt")} if payment_dir.is_dir() else set()
+    missing = EXPECTED_PAYMENT_FILES - found
+    if missing:
+        raise SystemExit(
+            "Pinned source is missing expected payment files: " + ", ".join(sorted(missing))
+        )
+
+    scanner = (
+        root
+        / "libs/common/annotation-scanner/src/main/java/com/github/wekite/features/FeaturesScanner.kt"
+    )
+    replace_once(
+        scanner,
+        "return FeaturesScanner(environment.codeGenerator, environment.logger)",
+        "return FeaturesScanner(environment.codeGenerator, environment.logger, environment.options)",
+    )
+    replace_once(
+        scanner,
+        "    private val logger: KSPLogger,\n) : SymbolProcessor {",
+        "    private val logger: KSPLogger,\n    private val options: Map<String, String>,\n) : SymbolProcessor {",
+    )
+
+    old_registry = '''        val symbols = resolver
+            .getSymbolsWithAnnotation("$HOOKS_CORE_PACKAGE.Feature")
+            .filterIsInstance<KSClassDeclaration>()
+            .toList()
+'''
+    new_registry = '''        val allSymbols = resolver
+            .getSymbolsWithAnnotation("$HOOKS_CORE_PACKAGE.Feature")
+            .filterIsInstance<KSClassDeclaration>()
+            .toList()
+
+        // In the independent build, only expose features assigned to the requested category.
+        // Category "API" is always kept: shared services (e.g. WeSettingsInjector,
+        // WeChatInputBarApi) live there and payment features plus the module settings
+        // entry point depend on them. If no payment feature is registered, the generated
+        // list is still non-empty because the API features remain, so settings pages
+        // keep rendering instead of hitting an empty-registry early return.
+        val requestedCategory = options["wekite.featureCategory"]?.takeIf { it.isNotBlank() }
+        val alwaysIncludedCategories = setOf("API")
+        val symbols = if (requestedCategory == null) {
+            allSymbols
+        } else {
+            allSymbols.filter { symbol ->
+                val annotation = symbol.annotations.firstOrNull { it.shortName.asString() == "Feature" }
+                    ?: return@filter false
+                val categoriesArg = annotation.arguments.firstOrNull { it.name?.asString() == "categories" }
+                val categories = categoriesArg?.value as? List<*> ?: emptyList<Any>()
+                val categoryNames = categories.mapNotNull { it as? String }
+                requestedCategory in categoryNames ||
+                    categoryNames.any { it in alwaysIncludedCategories }
+            }
+        }
+        logger.info(
+            "WeKite feature registry: included ${symbols.size}/${allSymbols.size} feature(s); " +
+                "category=${requestedCategory ?: "ALL"}"
+        )
+'''
+    replace_once(scanner, old_registry, new_registry)
+
+    app_gradle = root / "app/build.gradle.kts"
+    replace_once(
+        app_gradle,
+        '        applicationId = libs.versions.namespace.get()',
+        '        applicationId = "com.github.wekite.paymentonly"',
+    )
+    replace_once(
+        app_gradle,
+        '        buildConfigField("String", "TAG", "\\"WeKite\\"")',
+        '        buildConfigField("String", "TAG", "\\"WeKite-PaymentOnly\\"")',
+    )
+    replace_once(
+        app_gradle,
+        '    arg("room.generateKotlin", "true")',
+        '    arg("room.generateKotlin", "true")\n    arg("wekite.featureCategory", "红包与支付")',
+    )
+
+    settings = root / "app/src/main/java/com/github/wekite/activity/settings/SettingsActivity.kt"
+    old_categories = '''val FEATURE_CATEGORIES = listOf(
+    "聊天" to MaterialSymbols.Outlined.Chat,
+    "联系人与群组" to MaterialSymbols.Outlined.Contacts,
+    "红包与支付" to MaterialSymbols.Outlined.Payments,
+    "朋友圈" to MaterialSymbols.Outlined.Camera,
+    "音视频通话" to MaterialSymbols.Outlined.Call,
+    "界面美化" to MaterialSymbols.Outlined.Imagesearch_roller,
+    "公众号" to MaterialSymbols.Outlined.Newspaper,
+    "小程序" to MaterialSymbols.Outlined.Package_2,
+    "系统与隐私" to MaterialSymbols.Outlined.Wand_stars,
+)'''
+    new_categories = '''val FEATURE_CATEGORIES = listOf(
+    "红包与支付" to MaterialSymbols.Outlined.Payments,
+)'''
+    replace_once(settings, old_categories, new_categories)
+
+    strings = root / "app/src/main/res/values/strings.xml"
+    replace_once(
+        strings,
+        "<string name=\"app_name\">WeKite</string>",
+        "<string name=\"app_name\">WeKite 红包与支付</string>",
+    )
+    replace_once(
+        strings,
+        "<string name=\"app_description\">WeChat, now with superpowers</string>",
+        "<string name=\"app_description\">WeKite 红包与支付独立模块</string>",
+    )
+
+    # Fail loudly if any of the patched edits above damaged the module-settings
+    # entry points, instead of silently shipping an APK whose button does nothing.
+    verify_entry_points_intact(root)
+
+    print("Payment-only patch applied.")
+    print(f"Feature category: {CATEGORY}")
+    print("Payment source/settings files verified: " + ", ".join(sorted(EXPECTED_PAYMENT_FILES)))
+    print("Application ID: com.github.wekite.paymentonly")
+    print("Module entry points preserved: " + ", ".join(PRESERVED_ENTRY_FILES))
+    print("Shared upstream APIs and runtime are retained for feature compatibility.")
+
+
+if __name__ == "__main__":
+    main()

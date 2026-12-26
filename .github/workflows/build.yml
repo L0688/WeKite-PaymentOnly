@@ -1,9 +1,13 @@
 name: Build WeKite Payment Only APKs
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'WeKite 上游 ref（分支 / tag / commit），留空则使用 master'
+        required: false
+        default: master
+        type: string
 
 permissions:
   contents: read
@@ -15,7 +19,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Checkout builder files
+      - name: Checkout repository files
         uses: actions/checkout@v7
 
       - name: Set up Java 21
@@ -43,28 +47,31 @@ jobs:
           test -d "$ANDROID_HOME/build-tools/37.0.0"
           test -f "$ANDROID_HOME/ndk/30.0.14904198/source.properties"
 
-      - name: Extract payment-only builder
+      - name: Check payment-only script
         shell: bash
         run: |
           set -euxo pipefail
-          test -f WeKite-PaymentOnly-Builder.zip
-          unzip -o WeKite-PaymentOnly-Builder.zip -d builder
-          test -f builder/scripts/prepare-payment-only.py
+          test -f scripts/prepare-payment-only.py
 
-      - name: Clone pinned WeKite source
+      - name: Clone WeKite source
         shell: bash
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
         run: |
           set -euxo pipefail
+          echo "Building upstream ref: $UPSTREAM_REF"
           git clone --filter=blob:none --no-checkout https://github.com/SymonChu/WeKite.git upstream
-          git -C upstream fetch --depth 1 origin ffb3b970c86c731e38cf72f0e70b178f4d08aba5
-          git -C upstream checkout --detach ffb3b970c86c731e38cf72f0e70b178f4d08aba5
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_REF"
+          # FETCH_HEAD covers branch, tag and commit SHA alike.
+          git -C upstream checkout --detach FETCH_HEAD
           git -C upstream submodule update --init --recursive
+          git -C upstream log --oneline -1
 
       - name: Apply payment-only source patch
         shell: bash
         run: |
           set -euxo pipefail
-          python3 builder/scripts/prepare-payment-only.py upstream
+          python3 scripts/prepare-payment-only.py upstream
 
       - name: Fix module settings activity proxy for standalone application ID
         working-directory: upstream

@@ -1,0 +1,44 @@
+# WeKite Payment-Only Builder
+
+This repository prepares the pinned WeKite source for a separate LSPosed module that registers only the feature category **红包与支付**.
+
+## 仓库结构
+
+- `.github/workflows/build.yml` — GitHub Actions 构建工作流
+- `scripts/prepare-payment-only.py` — 裁剪/打包前处理脚本（直接从仓库读取，不再需要 zip）
+
+## 上游源码
+
+- Repository: https://github.com/SymonChu/WeKite
+- 默认跟随上游 `master` 最新提交构建（工作流不再硬编码 commit hash）
+- 需要复现固定版本时，在 **Run workflow** 的 `upstream_ref` 输入框填入 commit 或 tag，例如 v4.08 对应 `ffb3b970c86c731e38cf72f0e70b178f4d08aba5`
+- Upstream license: GPL-3.0. The upstream `LICENSE` file is retained in the cloned source tree.
+
+## Included features
+
+The category has five registered features: automatic red-packet opening, automatic transfer acceptance, historical red-packet scanning, red-packet details, and allowing receipt of self-sent red packets in private chats. The supporting `RedPacketSettings.kt` and `TransferSettings.kt` files are also checked by the patch script.
+
+## What the patch does
+
+- Filters the KSP-generated feature registry to the exact category `红包与支付`, while always keeping the `API` category so shared services (e.g. `WeSettingsInjector`, `WeChatInputBarApi`) stay registered and the module settings entry inside WeChat keeps working.
+- Keeps the payment feature implementations unchanged.
+- Keeps supporting database/message/network/contact APIs, LSPosed entry points, Gradle modules, and submodules required by those features.
+- Changes the installed application ID to `com.github.wekite.paymentonly` and the visible app name to `WeKite 红包与支付`.
+- Narrows the module settings category list to `红包与支付`.
+- Verifies module entry points (`MainActivity`, `SettingsActivity`, `HomePager`, `FeaturesPager`, `WeSettingsInjector`, `TransparentActivity`, `WeStartActivityApi`, `ModuleLoader`, `StartupAgent`, `AndroidManifest.xml`) are intact after patching.
+
+This is a feature-registry extraction, not a complete deletion of every unrelated upstream source file. Shared runtime and build dependencies are intentionally retained so payment features continue to compile and operate.
+
+## 修改裁剪逻辑
+
+裁剪逻辑直接改 `scripts/prepare-payment-only.py` 即可，提交后工作流会自动使用最新脚本，不再需要重新打包 zip。
+
+## GitHub Actions 构建
+
+1. 打开仓库的 **Actions** 标签页，选择 **Build WeKite Payment Only APKs**，点击 **Run workflow**（仅支持手动 `workflow_dispatch` 触发）。
+2. `upstream_ref` 留空即使用上游 `master` 最新提交；需要复现某个版本时填入对应 commit 或 tag。
+3. 构建成功后下载 `WeKite-PaymentOnly-APKs` 产物，其中包含 standard / legacy 两个 APK 以及 `SHA256SUMS.txt`。
+
+## Verification status
+
+The patch script has exact-match guards and verifies the expected payment source files before changing the source. The workflow has not yet been executed successfully against this account's repository. A successful cloud build is still required, followed by installation and LSPosed/WeChat device testing.
