@@ -279,15 +279,30 @@ def main() -> None:
     home_menu_entry.write_text(
         '''package com.github.wekite.features.items.system
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.BaseAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.github.wekite.activity.settings.SettingsActivity
 import com.github.wekite.features.api.ui.WeHomeScreenPopupMenuApi
 import com.github.wekite.features.core.ApiFeature
 import com.github.wekite.features.core.Feature
-import com.github.wekite.utils.HostInfo
 import com.github.wekite.utils.HookParam
+import com.github.wekite.utils.HostInfo
+import com.github.wekite.utils.WeLogger
+import dev.ujhhgtg.reflekt.reflekt
+import dev.ujhhgtg.reflekt.utils.isSubclassOf
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 
 @Feature(
     name = "首页菜单模块设置入口",
@@ -297,23 +312,19 @@ import com.github.wekite.utils.HookParam
 object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
-    private const val MENU_ITEM_ID = 0x574B4554
+    private const val TAG = "WeHomeScreenModuleSettingsEntry"
+    private const val HEADER_TAG = "wekite_home_menu_header"
 
-    override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
-        listOf(
-            WeHomeScreenPopupMenuApi.MenuItem(
-                id = MENU_ITEM_ID,
-                text = "模块设置",
-                drawable = ColorDrawable(Color.TRANSPARENT),
-                onClick = {
-                    val context = HostInfo.application
-                    val intent = Intent(context, SettingsActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(intent)
-                }
-            )
-        )
+    private val hookedGetViewMethods = ConcurrentHashMap.newKeySet<Method>()
+
+    // 不往可滚动列表里塞普通项；改为在弹窗滚动容器上方插入固定表头。
+    // getMenuItems 的 param 正是 PlusSubMenuHelper.addItem 的 HookParam，
+    // 借此拿到 helper/HomeUI 实例与 BaseAdapter。
+    override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> {
+        runCatching { prepareFixedHeader(param) }
+            .onFailure { WeLogger.w(TAG, "failed to prepare fixed header: ${it.message}") }
+        return emptyList()
+    }
 
     override fun onEnable() {
         WeHomeScreenPopupMenuApi.addProvider(this)
@@ -321,6 +332,126 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
 
     override fun onDisable() {
         WeHomeScreenPopupMenuApi.removeProvider(this)
+        hookedGetViewMethods.clear()
+    }
+
+    private fun prepareFixedHeader(param: HookParam) {
+        val thisObj = param.thisObject ?: return
+        val baseAdapter = findBaseAdapter(thisObj) ?: return
+        val getView = baseAdapter.reflekt().firstMethod { name = "getView" }
+        if (!hookedGetViewMethods.add(getView.self)) return
+        getView.hookAfter {
+            val child = result as? View ?: return@hookAfter
+            runCatching { insertHeaderAboveScrollContainer(child) }
+                .onFailure { WeLogger.w(TAG, "failed to insert fixed header: ${it.message}") }
+        }
+    }
+
+    private fun findBaseAdapter(root: Any): BaseAdapter? {
+        runCatching {
+            root.reflekt().firstField { type { it isSubclassOf BaseAdapter::class } }.get()
+        }.getOrNull()?.let { return it as? BaseAdapter }
+
+        // WeChat 8.0.70+ 把 + 号弹窗移到了 HomeUI，helper 是 HomeUI 的一个字段。
+        for (field in root.javaClass.declaredFields) {
+            field.isAccessible = true
+            val value = runCatching { field.get(root) }.getOrNull() ?: continue
+            if (value is BaseAdapter) return value
+            if (value.javaClass.name.startsWith("com.tencent.mm")) {
+                runCatching {
+                    value.reflekt().firstField { type { it isSubclassOf BaseAdapter::class } }.get()
+                }.getOrNull()?.let { return it as? BaseAdapter }
+            }
+        }
+        return null
+    }
+
+    private fun insertHeaderAboveScrollContainer(child: View) {
+        var parent = child.parent
+        var scroll: View? = null
+        while (parent is View) {
+            if (isScrollContainer(parent)) {
+                scroll = parent
+                break
+            }
+            parent = parent.parent
+        }
+        val scrollContainer = scroll ?: return
+        val container = scrollContainer.parent as? ViewGroup ?: return
+        if (container.findViewWithTag<View>(HEADER_TAG) != null) return
+
+        val header = buildHeader(container.context)
+        val index = container.indexOfChild(scrollContainer).coerceAtLeast(0)
+        container.addView(header, index)
+    }
+
+    private fun isScrollContainer(view: View): Boolean {
+        if (view is AdapterView<*>) return true
+        if (view is android.widget.ScrollView) return true
+        val name = view.javaClass.name
+        return name.startsWith("androidx.recyclerview.widget.RecyclerView") ||
+            name.startsWith("androidx.core.widget.NestedScrollView") ||
+            name.endsWith("NestedScrollView")
+    }
+
+    private fun buildHeader(context: Context): View {
+        val density = context.resources.displayMetrics.density
+        val row = LinearLayout(context).apply {
+            tag = HEADER_TAG
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (16 * density).toInt(),
+                (14 * density).toInt(),
+                (16 * density).toInt(),
+                (14 * density).toInt()
+            )
+            isClickable = true
+            setOnClickListener { openSettings(context) }
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val iconView = ImageView(context).apply {
+            val iconSize = (24 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
+            val drawable = manageIcon()
+            if (drawable != null) {
+                drawable.mutate()
+                drawable.setTint(Color.WHITE)
+                setImageDrawable(drawable)
+            }
+        }
+
+        val titleView = TextView(context).apply {
+            text = "模块设置"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (12 * density).toInt()
+            }
+        }
+
+        row.addView(iconView)
+        row.addView(titleView)
+        return row
+    }
+
+    private fun manageIcon(): Drawable? =
+        runCatching {
+            HostInfo.application.getDrawable(android.R.drawable.ic_menu_manage)
+        }.getOrNull()
+
+    private fun openSettings(context: Context) {
+        val intent = Intent(context, SettingsActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
     }
 }
 ''',
