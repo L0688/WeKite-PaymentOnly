@@ -279,9 +279,14 @@ def main() -> None:
     home_menu_entry.write_text(
         '''package com.github.wekite.features.items.system
 
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import com.github.wekite.activity.settings.SettingsActivity
 import com.github.wekite.features.api.ui.WeHomeScreenPopupMenuApi
@@ -299,13 +304,14 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
     private const val MENU_ITEM_ID = 0x574B4554
+    private const val ICON_SIZE = 48
 
     override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
         listOf(
             WeHomeScreenPopupMenuApi.MenuItem(
                 id = MENU_ITEM_ID,
                 text = "模块设置",
-                drawable = manageIcon(),
+                drawable = createWhiteSettingsIcon(HostInfo.application),
                 onClick = {
                     val context = HostInfo.application
                     val intent = Intent(context, SettingsActivity::class.java).apply {
@@ -324,11 +330,51 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         WeHomeScreenPopupMenuApi.removeProvider(this)
     }
 
-    private fun manageIcon(): Drawable =
-        runCatching {
-            HostInfo.application.getDrawable(android.R.drawable.ic_menu_manage)
-        }.getOrNull()?.mutate()?.apply { setTint(Color.WHITE) }
-            ?: ColorDrawable(Color.TRANSPARENT)
+    // 自绘白色齿轮图标，保证非空、白色且有固有尺寸，不依赖系统资源与 tint。
+    private fun createWhiteSettingsIcon(context: Context): Drawable {
+        val bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val cx = ICON_SIZE / 2f
+        val cy = ICON_SIZE / 2f
+
+        // 齿轮外圈
+        canvas.drawCircle(cx, cy, ICON_SIZE * 0.30f, paint)
+        // 八个齿
+        val toothPaint = Paint(paint).apply {
+            style = Paint.Style.FILL
+        }
+        val toothLength = ICON_SIZE * 0.22f
+        val toothWidth = ICON_SIZE * 0.14f
+        val toothOffset = ICON_SIZE * 0.34f
+        for (i in 0 until 8) {
+            val angle = Math.toRadians((i * 45).toDouble())
+            val dx = (Math.cos(angle) * toothOffset).toFloat()
+            val dy = (Math.sin(angle) * toothOffset).toFloat()
+            canvas.save()
+            canvas.translate(cx + dx, cy + dy)
+            canvas.rotate(i * 45f)
+            canvas.drawRoundRect(
+                RectF(-toothLength / 2f, -toothWidth / 2f, toothLength / 2f, toothWidth / 2f),
+                toothWidth / 4f,
+                toothWidth / 4f,
+                toothPaint
+            )
+            canvas.restore()
+        }
+        // 中心镂空圆
+        val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.TRANSPARENT
+            style = Paint.Style.FILL
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+        }
+        canvas.drawCircle(cx, cy, ICON_SIZE * 0.12f, holePaint)
+
+        return BitmapDrawable(context.resources, bitmap)
+    }
 }
 ''',
         encoding="utf-8",
