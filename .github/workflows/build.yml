@@ -56,8 +56,8 @@ jobs:
         run: |
           set -euxo pipefail
           git clone --filter=blob:none --no-checkout https://github.com/SymonChu/WeKite.git upstream
-          git -C upstream fetch --depth 1 origin 19bffe4c98c8ccd966de47a4ebd059dc2a6286d8
-          git -C upstream checkout --detach 19bffe4c98c8ccd966de47a4ebd059dc2a6286d8
+          git -C upstream fetch --depth 1 origin ffb3b970c86c731e38cf72f0e70b178f4d08aba5
+          git -C upstream checkout --detach ffb3b970c86c731e38cf72f0e70b178f4d08aba5
           git -C upstream submodule update --init --recursive
 
       - name: Apply payment-only source patch
