@@ -285,7 +285,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import com.github.wekite.activity.settings.SettingsActivity
@@ -294,6 +293,7 @@ import com.github.wekite.features.core.ApiFeature
 import com.github.wekite.features.core.Feature
 import com.github.wekite.utils.HookParam
 import com.github.wekite.utils.HostInfo
+import kotlin.math.roundToInt
 
 @Feature(
     name = "首页菜单模块设置入口",
@@ -304,7 +304,6 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
     private const val MENU_ITEM_ID = 0x574B4554
-    private const val ICON_SIZE = 48
 
     override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
         listOf(
@@ -330,50 +329,53 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         WeHomeScreenPopupMenuApi.removeProvider(this)
     }
 
-    // 自绘白色齿轮图标，保证非空、白色且有固有尺寸，不依赖系统资源与 tint。
+    // 自绘白色齿轮图标，按 24dp 生成并留透明边距，匹配微信原生菜单图标视觉大小。
     private fun createWhiteSettingsIcon(context: Context): Drawable {
-        val bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888)
+        val dm = context.resources.displayMetrics
+        val sizePx = (24f * dm.density).roundToInt()
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+        val stroke = 2f * dm.density
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = stroke
+            strokeCap = Paint.Cap.ROUND
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.FILL
         }
-        val cx = ICON_SIZE / 2f
-        val cy = ICON_SIZE / 2f
 
-        // 齿轮外圈
-        canvas.drawCircle(cx, cy, ICON_SIZE * 0.30f, paint)
-        // 八个齿
-        val toothPaint = Paint(paint).apply {
-            style = Paint.Style.FILL
-        }
-        val toothLength = ICON_SIZE * 0.22f
-        val toothWidth = ICON_SIZE * 0.14f
-        val toothOffset = ICON_SIZE * 0.34f
+        // 外圈（半径约 sizePx * 0.34f，四周留透明边距）
+        val ringRadius = sizePx * 0.34f
+        canvas.drawCircle(cx, cy, ringRadius, ringPaint)
+
+        // 八个齿：从外圈向外延伸一小段
+        val toothInner = ringRadius
+        val toothOuter = ringRadius + sizePx * 0.11f
         for (i in 0 until 8) {
             val angle = Math.toRadians((i * 45).toDouble())
-            val dx = (Math.cos(angle) * toothOffset).toFloat()
-            val dy = (Math.sin(angle) * toothOffset).toFloat()
-            canvas.save()
-            canvas.translate(cx + dx, cy + dy)
-            canvas.rotate(i * 45f)
-            canvas.drawRoundRect(
-                RectF(-toothLength / 2f, -toothWidth / 2f, toothLength / 2f, toothWidth / 2f),
-                toothWidth / 4f,
-                toothWidth / 4f,
-                toothPaint
+            val cos = Math.cos(angle).toFloat()
+            val sin = Math.sin(angle).toFloat()
+            canvas.drawLine(
+                cx + cos * toothInner,
+                cy + sin * toothInner,
+                cx + cos * toothOuter,
+                cy + sin * toothOuter,
+                ringPaint
             )
-            canvas.restore()
         }
-        // 中心镂空圆
-        val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.TRANSPARENT
-            style = Paint.Style.FILL
-            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
-        }
-        canvas.drawCircle(cx, cy, ICON_SIZE * 0.12f, holePaint)
 
-        return BitmapDrawable(context.resources, bitmap)
+        // 中心圆点
+        canvas.drawCircle(cx, cy, sizePx * 0.09f, fillPaint)
+
+        bitmap.density = dm.densityDpi
+        return BitmapDrawable(context.resources, bitmap).apply {
+            setTargetDensity(dm.densityDpi)
+        }
     }
 }
 ''',
@@ -394,6 +396,16 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         "import android.widget.ImageView\nimport androidx.collection.mutableIntObjectMapOf",
         "import android.view.View\nimport android.view.ViewGroup\nimport android.widget.ImageView\n"
         "import android.widget.TextView\nimport androidx.collection.mutableIntObjectMapOf",
+    )
+    replace_once(
+        popup_menu_api,
+        "import java.util.concurrent.CopyOnWriteArrayList\n",
+        "import java.util.concurrent.CopyOnWriteArrayList\nimport kotlin.math.roundToInt\n",
+    )
+    replace_once(
+        popup_menu_api,
+        "import java.util.concurrent.CopyOnWriteArrayList\n",
+        "import java.util.concurrent.CopyOnWriteArrayList\nimport kotlin.math.roundToInt\n",
     )
     replace_once(
         popup_menu_api,
@@ -423,6 +435,20 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         "    private fun applyItemDrawableToRow(rowView: View) {\n"
         "        val drawable = findRowDrawable(rowView) ?: return\n"
         "        val imageView = findFirstImageView(rowView) ?: return\n"
+        "        val dm = imageView.context.resources.displayMetrics\n"
+        "        val sizePx = (24f * dm.density).roundToInt()\n"
+        "        imageView.scaleType = ImageView.ScaleType.FIT_CENTER\n"
+        "        imageView.adjustViewBounds = false\n"
+        "        val lp = imageView.layoutParams\n"
+        "        if (lp != null) {\n"
+        "            if (lp.width != sizePx || lp.height != sizePx) {\n"
+        "                lp.width = sizePx\n"
+        "                lp.height = sizePx\n"
+        "                imageView.layoutParams = lp\n"
+        "            }\n"
+        "        } else {\n"
+        "            imageView.layoutParams = ViewGroup.LayoutParams(sizePx, sizePx)\n"
+        "        }\n"
         "        imageView.setImageDrawable(drawable)\n"
         "        imageView.visibility = View.VISIBLE\n"
         "    }\n\n"
