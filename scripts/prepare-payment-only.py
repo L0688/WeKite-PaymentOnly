@@ -536,6 +536,58 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         '    }\n',
     )
 
+    # WeChat 8.0.81 (3240) removed the newtips model interface from the modern
+    # settings base item class; the base item now only carries an Intent field
+    # (Llf4/f). Match the Intent field instead of the missing interface.
+    we_settings_injector = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/ui/WeSettingsInjector.kt"
+    )
+    replace_once(
+        we_settings_injector,
+        '    private val classBaseSettingItem by dexClass(allowFailure = true) {\n'
+        '        matcher {\n'
+        '            usingEqStrings("", "activity", "context", "intent")\n'
+        '\n'
+        '            addMethod {\n'
+        '                name = "<init>"\n'
+        '                paramTypes("androidx.appcompat.app.AppCompatActivity")\n'
+        '            }\n'
+        '\n'
+        '            addInterface {\n'
+        '                className("com.tencent.mm.plugin.newtips.model", StringMatchType.StartsWith)\n'
+        '            }\n'
+        '        }\n'
+        '    }\n',
+        '    private val classBaseSettingItem by dexClass(allowFailure = true) {\n'
+        '        matcher {\n'
+        '            usingEqStrings("", "activity", "context", "intent")\n'
+        '\n'
+        '            addMethod {\n'
+        '                name = "<init>"\n'
+        '                paramTypes("androidx.appcompat.app.AppCompatActivity")\n'
+        '            }\n'
+        '\n'
+        '            addFieldForType(Intent::class.java)\n'
+        '        }\n'
+        '    }\n',
+    )
+
+    # classSettingItemClassesProvider.firstMethod() can pick the <init> instead of
+    # the Map-returning provider method; select the method by its Map return type.
+    we_chat_settings_manager = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/ui/WeChatSettingsManager.kt"
+    )
+    replace_once(
+        we_chat_settings_manager,
+        '        classSettingItemClassesProvider.reflekt().firstMethod()\n'
+        '            .hookAfterDirectly {\n',
+        '        classSettingItemClassesProvider.reflekt().firstMethod {\n'
+        '            returnType = Map::class.java\n'
+        '        }.hookAfterDirectly {\n',
+    )
+
     # Fail loudly if any of the patched edits above damaged the module-settings
     # entry points, instead of silently shipping an APK whose button does nothing.
     verify_entry_points_intact(root)
