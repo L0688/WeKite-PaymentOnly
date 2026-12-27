@@ -43,6 +43,8 @@ PRESERVED_ENTRY_FILES = (
     "app/src/main/java/com/github/wekite/ui/content/DexResolver.kt",
     "app/src/main/java/com/github/wekite/application/ModuleApplication.kt",
     "app/src/main/java/com/github/wekite/features/items/system/WeHomeScreenModuleSettingsEntry.kt",
+    "app/src/main/java/com/github/wekite/features/api/ui/WeMomentsContextMenuApi.kt",
+    "app/src/main/java/com/github/wekite/features/api/core/WeContactApi.kt",
 )
 
 # Entry markers that must still exist after patching. Missing markers mean the
@@ -95,6 +97,14 @@ PRESERVED_MARKERS = (
     (
         "app/src/main/java/com/github/wekite/features/items/system/WeHomeScreenModuleSettingsEntry.kt",
         "WeHomeScreenPopupMenuApi.addProvider(this)",
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/ui/WeMomentsContextMenuApi.kt",
+        'usingStrings("delete comment fail!!! snsInfo is null")',
+    ),
+    (
+        "app/src/main/java/com/github/wekite/features/api/core/WeContactApi.kt",
+        'usingEqStrings("MicroMsg.NetSceneVerifyUser.dkverify", "getLabelIdList, %s")',
     ),
     (
         "app/src/main/AndroidManifest.xml",
@@ -477,6 +487,53 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         "        return null\n"
         "    }\n\n"
         "    override fun onEnable() {\n",
+    )
+
+    # Adapt DexKit rules to WeChat 8.0.81 (3240). The old rules relied on strings
+    # that moved (or were split across methods), so DexKit found nothing.
+    moments_context_menu_api = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/ui/WeMomentsContextMenuApi.kt"
+    )
+    replace_once(
+        moments_context_menu_api,
+        '    private val methodOnItemSelected by dexMethod {\n'
+        '        searchPackages("com.tencent.mm.plugin.sns.ui.listener")\n'
+        '        matcher {\n'
+        '            usingStrings(\n'
+        '                "delete comment fail!!! snsInfo is null",\n'
+        '                "send photo fail, mediaObj is null",\n'
+        '                "mediaObj is null, send failed!"\n'
+        '            )\n'
+        '        }\n'
+        '    }\n',
+        '    private val methodOnItemSelected by dexMethod {\n'
+        '        searchPackages("com.tencent.mm.plugin.sns.ui.listener")\n'
+        '        matcher {\n'
+        '            paramTypes("android.view.MenuItem", "int")\n'
+        '            returnType(Void.TYPE)\n'
+        '            usingStrings("delete comment fail!!! snsInfo is null")\n'
+        '        }\n'
+        '    }\n',
+    )
+
+    we_contact_api = (
+        root
+        / "app/src/main/java/com/github/wekite/features/api/core/WeContactApi.kt"
+    )
+    replace_once(
+        we_contact_api,
+        '    private val ctorNetSceneVerifyUser by dexConstructor {\n'
+        '        searchPackages("com.tencent.mm.pluginsdk.model")\n'
+        '        matcher {\n'
+        '            usingEqStrings("MicroMsg.NetSceneVerifyUser.dkverify", "getLabelIdList, %s")\n'
+        '        }\n'
+        '    }\n',
+        '    private val ctorNetSceneVerifyUser by dexConstructor {\n'
+        '        matcher {\n'
+        '            usingEqStrings("MicroMsg.NetSceneVerifyUser.dkverify", "getLabelIdList, %s")\n'
+        '        }\n'
+        '    }\n',
     )
 
     # Fail loudly if any of the patched edits above damaged the module-settings
