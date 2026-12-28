@@ -125,55 +125,31 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def patch_red_packet_settings(path: Path) -> None:
-    replace_once(
-        path,
-        "import androidx.compose.material3.ListItem\n",
-        "import androidx.compose.material3.Checkbox\nimport androidx.compose.material3.ListItem\n",
-    )
-    replace_once(
-        path,
-        "    @Serializable\n    data class RuleSet(\n",
-        """    @Serializable
-    enum class PacketType(val displayName: String) {
-        NON_EXCLUSIVE("非专属红包（普通／拼手气）"),
-        EXCLUSIVE("专属红包")
-    }
-
-    @Serializable
-    data class RuleSet(
-""",
-    )
     for old, new in (
         (
             "        val grabSelf: AutomationToggleRule = AutomationToggleRule(),\n",
-            "        val packetTypes: Set<PacketType> = PacketType.entries.toSet(),\n"
             "        val exclusiveSelfOnly: AutomationToggleRule = AutomationToggleRule(enabled = true),\n",
         ),
         (
             "        val grabSelf: AutomationToggleRule? = null,\n",
-            "        val packetTypes: Set<PacketType>? = null,\n"
             "        val exclusiveSelfOnly: AutomationToggleRule? = null,\n",
         ),
-        ("            grabSelf,\n", "            packetTypes,\n            exclusiveSelfOnly,\n"),
-        ("        GRAB_SELF,\n", "        PACKET_TYPES,\n        EXCLUSIVE_SELF_ONLY,\n"),
+        ("            grabSelf,\n", "            exclusiveSelfOnly,\n"),
+        ("        GRAB_SELF,\n", "        EXCLUSIVE_SELF_ONLY,\n"),
         (
             "            grabSelf = overrides.grabSelf ?: grabSelf,\n",
-            "            packetTypes = overrides.packetTypes ?: packetTypes,\n"
             "            exclusiveSelfOnly = overrides.exclusiveSelfOnly ?: exclusiveSelfOnly,\n",
         ),
         (
             "        if (grabSelf != null) add(RuleKey.GRAB_SELF)\n",
-            "        if (packetTypes != null) add(RuleKey.PACKET_TYPES)\n"
             "        if (exclusiveSelfOnly != null) add(RuleKey.EXCLUSIVE_SELF_ONLY)\n",
         ),
         (
             "        RuleKey.GRAB_SELF -> copy(grabSelf = rules.grabSelf)\n",
-            "        RuleKey.PACKET_TYPES -> copy(packetTypes = rules.packetTypes)\n"
             "        RuleKey.EXCLUSIVE_SELF_ONLY -> copy(exclusiveSelfOnly = rules.exclusiveSelfOnly)\n",
         ),
         (
             "        RuleKey.GRAB_SELF -> copy(grabSelf = null)\n",
-            "        RuleKey.PACKET_TYPES -> copy(packetTypes = null)\n"
             "        RuleKey.EXCLUSIVE_SELF_ONLY -> copy(exclusiveSelfOnly = null)\n",
         ),
     ):
@@ -183,48 +159,12 @@ def patch_red_packet_settings(path: Path) -> None:
     replace_once(
         path,
         anchor,
-        """            val packetTypesEditable = overriddenKeys == null || RuleKey.PACKET_TYPES in overriddenKeys
-            RuleHeader(
-                title = "红包类型筛选",
-                summary = if (rules.packetTypes.isEmpty()) {
-                    "未选择任何类型"
-                } else {
-                    "已选 ${rules.packetTypes.size} 项"
-                },
-                enabled = rules.packetTypes.isNotEmpty(),
-                key = RuleKey.PACKET_TYPES,
-                overriddenKeys = overriddenKeys,
-                parentLabel = parentLabel,
-                onActivate = onActivate,
-                onReset = onReset,
-                onEnabledChange = { enabled ->
-                    onChange(
-                        RuleKey.PACKET_TYPES,
-                        rules.copy(packetTypes = if (enabled) PacketType.entries.toSet() else emptySet())
-                    )
-                }
-            )
-            PacketType.entries.forEach { type ->
-                val selected = type in rules.packetTypes
-                ListItem(
-                    colors = dialogListItemColors(),
-                    modifier = Modifier.clickable(enabled = packetTypesEditable) {
-                        val updated = if (selected) rules.packetTypes - type else rules.packetTypes + type
-                        onChange(RuleKey.PACKET_TYPES, rules.copy(packetTypes = updated))
-                    },
-                    leadingContent = {
-                        Checkbox(checked = selected, enabled = packetTypesEditable, onCheckedChange = null)
-                    },
-                    headlineContent = { Text(type.displayName) }
-                )
-            }
-
-            RuleHeader(
-                title = "如果是专属红包不是我的则不抢",
+        """            RuleHeader(
+                title = "专属红包非己不领",
                 summary = if (rules.exclusiveSelfOnly.enabled) {
-                    "仅领取明确发给当前账号的专属红包"
+                    "能读取接收人时校验本人；读不到时照常尝试领取"
                 } else {
-                    "关闭时不自动领取专属红包"
+                    "不检查专属红包接收人"
                 },
                 enabled = rules.exclusiveSelfOnly.enabled,
                 key = RuleKey.EXCLUSIVE_SELF_ONLY,
@@ -255,7 +195,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
         ),
         (
             "        val headImg: String = \"\",\n",
-            "        val exclusiveRecipient: String?,\n",
+            "        val exclusiveRecipientToVerify: String?,\n",
         ),
     ):
         replace_once(path, anchor, addition + anchor)
@@ -264,41 +204,25 @@ def patch_auto_open_red_packets(path: Path) -> None:
     replace_once(
         path,
         anchor,
-        """            // 8.0.81: a non-empty wcpayinfo.exclusive_recv_username identifies an exclusive packet.
-            // PrepareLuckyMoney sends hbType 0 (normal) or 1 (lucky draw); no equivalent
-            // mapping is verified for the incoming subtype, nativeurl msgtype or channelid.
-            // Without an exclusive recipient, keep ordinary and lucky-draw on the same legacy path.
-            val recipientTag = "exclusive_recv_username"
-            val payInfo = if (recipientTag in xmlContent) {
-                NativeXmlParser.toXmlObject(xmlContent).getByPath("msg.appmsg.wcpayinfo") ?: return
+        """            // An unreadable recipient must not block the original claim flow.
+            val exclusiveRecipientToVerify = if (settings.exclusiveSelfOnly.enabled &&
+                "<exclusive_recv_username" in xmlContent
+            ) {
+                runCatching {
+                    val recipient = NativeXmlParser.toXmlObject(xmlContent)
+                        .getByPath("msg.appmsg.wcpayinfo.exclusive_recv_username") as? XmlPrimitive
+                    recipient?.value?.takeIf { it.isNotBlank() }
+                }.getOrNull()
             } else null
-            val exclusiveRecipient = when (val recipient = payInfo?.getByPath(recipientTag)) {
-                null -> null
-                is XmlPrimitive -> recipient.value.takeIf { it.isNotBlank() }
-                else -> return
-            }
-            val packetType = if (exclusiveRecipient == null) {
-                RedPacketSettings.PacketType.NON_EXCLUSIVE
-            } else {
-                RedPacketSettings.PacketType.EXCLUSIVE
-            }
-            if (packetType !in settings.packetTypes) return
-            if (exclusiveRecipient != null &&
-                (!settings.exclusiveSelfOnly.enabled || !isExclusiveRecipientSelf(exclusiveRecipient))
-            ) return
+            if (!canOpenForExclusiveRecipient(exclusiveRecipientToVerify)) return
 
-            val nativeUrl = if (exclusiveRecipient == null) {
-                extractXmlParam(xmlContent, "nativeurl")
-            } else {
-                (payInfo?.getByPath("nativeurl") as? XmlPrimitive)?.value.orEmpty()
-            }
-""",
+""" + anchor,
     )
     anchor = '            thread(name = "OpenRedPacketThread") {\n                try {\n'
     replace_once(
         path,
         anchor,
-        anchor + """                    if (info.exclusiveRecipient != null && !isExclusiveRecipientSelf(info.exclusiveRecipient)) {
+        anchor + """                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
                         currentRedPacketMap.remove(sendId, info)
                         return@thread
                     }
@@ -307,14 +231,18 @@ def patch_auto_open_red_packets(path: Path) -> None:
     anchor = "            currentRedPacketMap[sendId] = RedPacketInfo(\n"
     replace_once(path, anchor, "            val info = RedPacketInfo(\n")
     anchor = "                headImg = headImg,\n"
-    replace_once(path, anchor, "                exclusiveRecipient = exclusiveRecipient,\n" + anchor)
+    replace_once(
+        path,
+        anchor,
+        "                exclusiveRecipientToVerify = exclusiveRecipientToVerify,\n" + anchor,
+    )
     anchor = "            val delayTime = settings.delayMillis()\n"
     replace_once(path, anchor, "            currentRedPacketMap[sendId] = info\n\n" + anchor)
     anchor = "                    val req = classReceiveLuckyMoney.clazz.createInstance(\n"
     replace_once(
         path,
         anchor,
-        """                    if (exclusiveRecipient != null && !isExclusiveRecipientSelf(exclusiveRecipient)) {
+        """                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
                         currentRedPacketMap.remove(sendId, info)
                         return@thread
                     }
@@ -325,9 +253,10 @@ def patch_auto_open_red_packets(path: Path) -> None:
     replace_once(
         path,
         anchor,
-        """    private fun isExclusiveRecipientSelf(recipient: String?): Boolean {
-        val self = WeApi.selfWxId
-        return self.isNotBlank() && recipient == self
+        """    private fun canOpenForExclusiveRecipient(recipientToVerify: String?): Boolean {
+        if (recipientToVerify == null) return true
+        val selfWxId = runCatching { WeApi.selfWxId }.getOrNull()
+        return !selfWxId.isNullOrBlank() && selfWxId == recipientToVerify
     }
 
 """ + anchor,
@@ -356,7 +285,8 @@ def main() -> None:
         raise SystemExit("Usage: prepare-payment-only.py <path-to-WeKite-checkout>")
 
     root = Path(sys.argv[1]).resolve()
-    if not (root / "settings.gradle.kts").is_file():
+    settings_gradle = root / "settings.gradle.kts"
+    if not settings_gradle.is_file():
         raise SystemExit(f"Not a WeKite checkout: {root}")
 
     payment_dir = root / "app/src/main/java/com/github/wekite/features/items/payment"
@@ -366,6 +296,14 @@ def main() -> None:
         raise SystemExit(
             "Pinned source is missing expected payment files: " + ", ".join(sorted(missing))
         )
+
+    # CI installs the upstream JDK; no toolchain download plugin is needed.
+    settings_source = settings_gradle.read_text(encoding="utf-8")
+    for line in settings_source.splitlines(keepends=True):
+        if line.lstrip().startswith('id("org.gradle.toolchains.foojay-resolver-convention")'):
+            block = "plugins {\n" + line + "}\n\n"
+            replace_once(settings_gradle, block if block in settings_source else line, "")
+            break
 
     scanner = (
         root
