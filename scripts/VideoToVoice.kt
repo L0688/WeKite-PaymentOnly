@@ -1,5 +1,6 @@
 package com.github.wekite.features.items.chat
 
+import android.os.SystemClock
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Mic
 import com.github.wekite.features.api.core.WeMessageApi
@@ -32,7 +33,8 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
     private const val SEND_INTERVAL_MS = 600L
     private const val DOWNLOAD_TIMEOUT_MS = 180_000L
     private const val DOWNLOAD_POLL_INTERVAL_MS = 500L
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
+    private const val DOWNLOAD_STALL_TIMEOUT_MS = 15_000L
+    private const val FILE_READY_TIMEOUT_MS = 3_000L
 
     private val taskCounter = AtomicLong(0L)
     private val pending = ConcurrentHashMap.newKeySet<String>()
@@ -92,28 +94,6 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
     private fun convertAndSend(msgInfo: MessageInfo, talker: String) {
         if (!isActive) return
 
-        var videoPath = resolveVideoPath(msgInfo)
-        if (videoPath == null) {
-            if (!WeServiceApi.requestVideoDownload(msgInfo)) {
-                WeLogger.w(TAG, "failed to start video download for msg=${msgInfo.id}")
-                toast("无法自动下载视频，请检查网络或视频是否已过期")
-                return
-            }
-            WeLogger.i(TAG, "started video download for msg=${msgInfo.id}")
-            toast("正在自动下载视频…")
-            videoPath = waitForVideo(msgInfo)
-            if (videoPath == null) {
-                if (!isActive) return
-                WeLogger.w(TAG, "video download timed out for msg=${msgInfo.id}")
-                toast("视频下载超时，请检查网络后重试")
-                return
-            }
-        }
-        val readyVideoPath = videoPath ?: return
-        if (!isActive) return
-        toast("正在提取视频音频…")
-        WeLogger.i(TAG, "converting video to voice: $readyVideoPath")
-
         val baseDir = File(KnownPaths.moduleCache.toFile(), "video-voice")
         if (!baseDir.exists() && !baseDir.mkdirs()) {
             toast("无法创建临时目录")
@@ -127,6 +107,9 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         }
 
         try {
+            val readyVideoPath = obtainVideo(msgInfo, workDir) ?: return
+            if (!isActive) return
+            toast("正在提取视频音频…")
             val totalMs = runCatching { encodeVideo(readyVideoPath, workDir.absolutePath) }
                 .onFailure { WeLogger.e(TAG, "native encodeVideo failed", it) }
                 .getOrDefault(0)
@@ -177,71 +160,95 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         }
     }
 
-    private fun resolveVideoPath(msgInfo: MessageInfo): String? {
-        val rawPath = msgInfo.imagePath?.trim().orEmpty()
-        if (rawPath.isEmpty()) return null
-
-        val restored = runCatching { WeServiceApi.getVideoMp4PathFromMsgInfo(msgInfo) }
-            .onFailure { WeLogger.w(TAG, "failed to restore video path", it) }
-            .getOrNull()
-        if (!restored.isNullOrBlank()) {
-            val restoredFile = File(restored)
-            if (isUsableVideoFile(restoredFile)) return restoredFile.absolutePath
+    private fun obtainVideo(msgInfo: MessageInfo, workDir: File): String? {
+        var state = WeServiceApi.videoState(msgInfo)
+        val cache = File(workDir, "input.mp4")
+        if (state.complete || state.status == null || state.hasAllBytes || msgInfo.isSelfSender) {
+            readableVideo(msgInfo, state, cache)?.let { return it }
         }
-
-        val baseName = rawPath.substringAfterLast('/').substringAfterLast('\\')
-        val candidates = listOf(
-            rawPath,
-            baseName,
-            rawPath.removeSuffix(".mp4"),
-            baseName.removeSuffix(".mp4"),
-            "$rawPath.mp4",
-            "$baseName.mp4"
-        ).filter { it.isNotBlank() }.distinct()
-        for (candidate in candidates) {
-            val direct = File(candidate)
-            if (isUsableVideoFile(direct)) return direct.absolutePath
+        if (msgInfo.isSelfSender) {
+            toast("无法读取已发送的视频文件")
+            return null
         }
-        return null
-    }
-
-    private fun waitForVideo(msgInfo: MessageInfo): String? {
-        val deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
+        val downloading = state.status == 112 && state.path != "NS"
+        if (!downloading && !WeServiceApi.requestVideoDownload(msgInfo, state)) {
+            WeLogger.w(TAG, "download rejected: msg=${msgInfo.id}, status=${state.status}")
+            toast("无法获取视频，请检查视频是否已过期")
+            return null
+        }
+        toast("正在自动获取视频…")
+        val start = SystemClock.elapsedRealtime()
+        var lastProgress = start
+        var retried = false
+        var previousFile: Pair<String, Long>? = null
+        while (isActive) {
+            Thread.sleep(DOWNLOAD_POLL_INTERVAL_MS)
             if (!isActive) return null
-            val path = resolveVideoPath(msgInfo)
-            if (path != null && waitForStableFile(path)) return path
-            try {
-                Thread.sleep(DOWNLOAD_POLL_INTERVAL_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+            val now = SystemClock.elapsedRealtime()
+            val next = WeServiceApi.videoState(msgInfo, state.name.takeIf { state.status != null })
+            if (next.status != state.status || next.current > state.current) lastProgress = now
+            state = next
+            if (state.complete || state.status == null || state.hasAllBytes) {
+                val path = readableVideo(msgInfo, state, cache)
+                if (path != null) {
+                    if (state.complete) return path
+                    val snapshot = path to File(path).length()
+                    if (snapshot == previousFile) return path
+                    previousFile = snapshot
+                    lastProgress = now
+                } else {
+                    previousFile = null
+                }
+                if (state.complete && now - lastProgress >= FILE_READY_TIMEOUT_MS) {
+                    WeLogger.w(TAG, "completed video unreadable: msg=${msgInfo.id}, size=${state.total}")
+                    toast("视频已下载，但无法读取视频文件")
+                    return null
+                }
+            } else {
+                previousFile = null
+            }
+            val failed = state.status == 198 || state.status == 113
+            val expired = now - start >= DOWNLOAD_TIMEOUT_MS
+            if (failed || expired || now - lastProgress >= DOWNLOAD_STALL_TIMEOUT_MS) {
+                WeLogger.w(TAG, "download stopped: msg=${msgInfo.id}, status=${state.status}, bytes=${state.current}/${state.total}")
+                if (!retried && !expired && !state.complete && WeServiceApi.requestVideoDownload(msgInfo, state)) {
+                    retried = true
+                    lastProgress = now
+                    continue
+                }
+                toast(if (failed) "视频获取失败，可能已过期或网络异常" else "视频获取超时，请检查网络后重试")
                 return null
             }
         }
         return null
     }
 
-    private fun waitForStableFile(path: String): Boolean {
-        val file = File(path)
-        var lastSize = file.length()
-        if (lastSize <= 0L) return false
-        repeat(3) {
-            if (!isActive) return false
-            try {
-                Thread.sleep(DOWNLOAD_POLL_INTERVAL_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
-            val currentSize = file.length()
-            if (currentSize <= 0L || currentSize != lastSize) return false
-            lastSize = currentSize
+    private fun File.hasVideoHeader(): Boolean = runCatching {
+        inputStream().use { input ->
+            val header = ByteArray(8)
+            input.read(header) == header.size &&
+                String(header, 4, 4, Charsets.US_ASCII) in setOf("ftyp", "moov", "mdat", "free", "wide")
         }
-        return true
-    }
+    }.getOrDefault(false)
 
-    private fun isUsableVideoFile(file: File): Boolean =
-        file.isFile && file.length() > 0L && file.extension.lowercase() !in IMAGE_EXTENSIONS
+    private fun readableVideo(msgInfo: MessageInfo, state: WeServiceApi.VideoState, cache: File): String? {
+        val paths = WeServiceApi.videoPaths(msgInfo, state)
+        for (path in paths) {
+            val file = File(path)
+            if (file.isFile && file.length() >= state.total && file.hasVideoHeader()) {
+                return file.absolutePath
+            }
+        }
+        for (path in paths) {
+            val copied = runCatching {
+                WeMessageApi.openVideoViaVfs(path)?.use { input ->
+                    cache.outputStream().use { output -> input.copyTo(output) }
+                }
+            }.getOrNull() ?: continue
+            if (copied >= state.total && cache.hasVideoHeader()) return cache.absolutePath
+        }
+        return null
+    }
 
     private fun toast(text: String) {
         runOnUiThread { showToast(text) }

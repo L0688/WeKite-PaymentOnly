@@ -1224,6 +1224,20 @@ def patch_video_to_voice(root: Path) -> None:
         '            returnType = "boolean"\n'
         '            usingEqStrings("MicroMsg.VideoLogic", "resetMsgRecv fileName : ")\n'
         '        }\n'
+        '    }\n'
+        '    private val methodVideoInfoByMessage by dexMethod(allowFailure = true) {\n'
+        '        matcher {\n'
+        '            paramCount(2)\n'
+        '            returnType = "java.util.List"\n'
+        '            usingEqStrings("MicroMsg.VideoInfoStorage", "getByMsg error[%s]")\n'
+        '        }\n'
+        '    }\n'
+        '    private val methodVideoPathByMessage by dexMethod(allowFailure = true) {\n'
+        '        matcher {\n'
+        '            paramCount(4)\n'
+        '            returnType = "java.lang.String"\n'
+        '            usingEqStrings("[f1]getVideoFullPath, businessType: ", "resType")\n'
+        '        }\n'
         '    }\n',
     )
     replace_once(
@@ -1234,45 +1248,86 @@ def patch_video_to_voice(root: Path) -> None:
         ) as String
     }
 ''',
-        '''    private fun videoFileNames(imagePath: String): List<String> {
-        val trimmed = imagePath.trim()
-        if (trimmed.isEmpty()) return emptyList()
-        val baseName = trimmed.substringAfterLast('/').substringAfterLast('\\\\')
-        return listOf(
-            baseName,
-            trimmed,
-            baseName.removeSuffix(".mp4"),
-            trimmed.removeSuffix(".mp4"),
-            "$baseName.mp4",
-            "$trimmed.mp4"
-        ).filter { it.isNotBlank() }.distinct()
+        '''    internal data class VideoState(
+        val name: String,
+        val status: Int?,
+        val current: Long,
+        val total: Long,
+        val path: String?
+    ) {
+        val complete get() = status == 199 || status == 143
+        val hasAllBytes get() = total > 0L && current >= total
     }
 
-    fun getVideoMp4PathFromMsgInfo(msgInfo: MessageInfo): String {
-        val imagePath = msgInfo.imagePath?.trim().orEmpty()
-        if (imagePath.isEmpty()) return ""
-        val service = runCatching { videoPathFeatureService }.getOrNull() ?: return ""
-        for (candidate in videoFileNames(imagePath)) {
-            val path = runCatching {
-                methodVideoPathFeatureServiceRestoreMp4Path.method.invoke(service, candidate) as? String
-            }.getOrNull()
-            if (!path.isNullOrBlank() && java.io.File(path).isFile) return path
+    private fun videoNames(msgInfo: MessageInfo): List<String> {
+        val base = msgInfo.imagePath.orEmpty().trim().substringAfterLast('/')
+        if (base.isBlank()) return emptyList()
+        val stem = base.removeSuffix(".mp4")
+        return listOf(base, stem, "$stem.mp4").distinct()
+    }
+
+    private fun videoRecord(msgInfo: MessageInfo, names: List<String>): Any? {
+        if (methodVideoInfoByMessage.isPlaceholder) return null
+        val lookup = methodVideoInfoByMessage.method
+        val storage = classVideoService.clazz.declaredMethods.firstOrNull {
+            Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == lookup.declaringClass
+        }?.invoke(null) ?: return null
+        for (name in names + "") {
+            val records = lookup.invoke(storage, msgInfo.instance, name) as? List<*>
+            records?.singleOrNull()?.let { return it }
         }
-        return ""
+        return null
     }
 
-    fun requestVideoDownload(msgInfo: MessageInfo): Boolean {
-        val imagePath = msgInfo.imagePath?.trim().orEmpty()
-        if (imagePath.isEmpty() || methodVideoLogicResetRecv.isPlaceholder) return false
-        val method = runCatching { methodVideoLogicResetRecv.method }.getOrNull() ?: return false
+    internal fun videoState(msgInfo: MessageInfo, knownName: String? = null): VideoState {
+        val names = if (knownName.isNullOrBlank()) videoNames(msgInfo) else listOf(knownName)
+        val values = runCatching {
+            val record = videoRecord(msgInfo, names) ?: return@runCatching null
+            record.javaClass.declaredMethods.single {
+                it.parameterCount == 0 && it.returnType == android.content.ContentValues::class.java
+            }.invoke(record) as android.content.ContentValues
+        }.getOrNull()
+        return VideoState(
+            values?.getAsString("filename")?.takeIf { it.isNotBlank() } ?: names.firstOrNull().orEmpty(),
+            values?.getAsInteger("status"),
+            maxOf(values?.getAsLong("filenowsize") ?: 0L, values?.getAsLong("netoffset") ?: 0L),
+            values?.getAsLong("totallen") ?: 0L,
+            values?.getAsString("video_path")
+        )
+    }
+
+    private fun messageVideoPath(msgInfo: MessageInfo, name: String): String? {
+        if (methodVideoPathByMessage.isPlaceholder) return null
+        val method = methodVideoPathByMessage.method
+        val video = method.parameterTypes[1].enumConstants?.firstOrNull {
+            (it as? Enum<*>)?.name == "VIDEO"
+        } ?: return null
+        val service = getServiceByClass(method.declaringClass.interfaces.first())
+        return method.invoke(service, msgInfo.instance, video, name, false) as? String
+    }
+
+    internal fun videoPaths(msgInfo: MessageInfo, state: VideoState): List<String> {
+        val paths = linkedSetOf<String>()
+        runCatching { messageVideoPath(msgInfo, state.name) }.getOrNull()?.let { paths.add(it) }
+        state.path?.let { paths.add(it) }
+        msgInfo.imagePath?.let { paths.add(it) }
+        for (name in listOf(state.name, state.name.removeSuffix(".mp4")).distinct()) {
+            if (name.isBlank()) continue
+            runCatching {
+                methodVideoPathFeatureServiceRestoreMp4Path.method.invoke(videoPathFeatureService, name) as? String
+            }.getOrNull()?.let { paths.add(it) }
+        }
+        return paths.filter { it.startsWith('/') || it.startsWith("wcf://") || it.startsWith("file://") }
+    }
+
+    internal fun requestVideoDownload(msgInfo: MessageInfo, state: VideoState): Boolean {
+        if (msgInfo.isSelfSender || methodVideoLogicResetRecv.isPlaceholder) return false
+        val method = methodVideoLogicResetRecv.method
         if (!Modifier.isStatic(method.modifiers)) return false
-        for (name in videoFileNames(imagePath)) {
-            val started = runCatching {
-                method.invoke(null, name) as? Boolean ?: false
-            }.getOrDefault(false)
-            if (started) return true
+        val names = if (state.status == null) videoNames(msgInfo) else listOf(state.name)
+        return names.any { name ->
+            name.isNotBlank() && runCatching { method.invoke(null, name) == true }.getOrDefault(false)
         }
-        return false
     }
 ''',
     )
@@ -1288,6 +1343,14 @@ def patch_video_to_voice(root: Path) -> None:
                  'addMenuItem.invoke(item.id, if (item.showModuleSuffix) "${item.text} [K]" else item.text, item.drawable)')
 
     messages = features / "api/core/WeMessageApi.kt"
+    replace_once(
+        messages,
+        '    private lateinit var vfsReadMethod: Method',
+        '''    internal fun openVideoViaVfs(path: String): InputStream? =
+        vfsReadMethod.invoke(null, path) as? InputStream
+
+    private lateinit var vfsReadMethod: Method''',
+    )
     # 8.0.81 adds a nullable quoted message and a source string to VoiceLogic.
     replace_once(
         messages,
