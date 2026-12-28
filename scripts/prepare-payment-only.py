@@ -243,6 +243,12 @@ def patch_red_packet_settings(path: Path) -> None:
                 } else DelayRule(),
 ''',
     )
+    replace_once(
+        path,
+        '                    supportingText = { Text($$"使用 $amount 表示抢到的金额") },\n',
+        '''                    supportingText = { Text($$"#$#：领取金额；#@#：群聊 @ 发包人") },
+''',
+    )
 
     anchor = "            val timeEditable = overriddenKeys == null || RuleKey.TIME_RANGE in overriddenKeys\n"
     replace_once(
@@ -288,6 +294,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
         ),
         (
             "        val headImg: String = \"\",\n",
+            "        val sender: String,\n"
             "        val exclusiveRecipientToVerify: String?,\n"
             "        val delayTime: Long,\n",
         ),
@@ -305,6 +312,9 @@ def patch_auto_open_red_packets(path: Path) -> None:
     private val nativeUrlField = XmlField("nativeurl")
     private val headImgField = XmlField("headimgurl")
     private val senderTitleField = XmlField("sendertitle")
+''' + r'''    private val replyPlaceholder = Regex(
+        listOf("#@#", "#\$#", "\$amount", "¥").joinToString("|") { Regex.escape(it) }
+    )
 ''',
     )
     replace_once(
@@ -377,6 +387,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
     replace_once(
         path,
         anchor,
+        "                sender = sender,\n"
         "                exclusiveRecipientToVerify = exclusiveRecipientToVerify,\n"
         "                delayTime = delayTime,\n" + anchor,
     )
@@ -403,6 +414,11 @@ def patch_auto_open_red_packets(path: Path) -> None:
     )
     replace_once(
         path,
+        '                WeMessageApi.sendText(info.talker, reply.replace("¥", "¥$displayAmount"))\n',
+        '                sendAutoReply(reply, info, displayAmount)\n',
+    )
+    replace_once(
+        path,
         r'''    private fun extractXmlParam(xml: String, tag: String): String {
         val pattern = "<$tag><!\\[CDATA\\[(.*?)]]></$tag>".toRegex()
         val match = pattern.find(xml)
@@ -412,7 +428,35 @@ def patch_auto_open_red_packets(path: Path) -> None:
         return matchSimple?.groupValues?.get(1) ?: ""
     }
 ''',
-        r'''    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
+        r'''    private fun sendAutoReply(template: String, info: RedPacketInfo, displayAmount: Double) {
+        val mentionSender = info.talker.isGroupChatWxId && "#@#" in template
+        val amount = displayAmount.toString()
+        val hasAmountPlaceholder = "#\$#" in template || "\$amount" in template
+        val senderLabel by lazy(LazyThreadSafetyMode.NONE) {
+            val groupName = if (mentionSender && info.sender.isNotBlank()) {
+                WeDatabaseApi.getGroupMemberDisplayName(info.talker, info.sender)
+            } else ""
+            val name = groupName.ifBlank { info.nickName }.ifBlank {
+                info.sender.takeIf { it.isNotBlank() }?.let(WeDatabaseApi::getDisplayName).orEmpty()
+            }.ifBlank { "发包人" }
+            if (mentionSender) "@$name\u2005" else name
+        }
+        val text = replyPlaceholder.replace(template) { match ->
+            when (match.value) {
+                "#@#" -> senderLabel
+                "#\$#", "\$amount" -> amount
+                // Keep the old standalone currency marker only in legacy templates.
+                else -> if (hasAmountPlaceholder) match.value else "¥$amount"
+            }
+        }
+        if (mentionSender) {
+            WeMessageApi.sendGroupMentionText(info.talker, text, info.sender)
+        } else {
+            WeMessageApi.sendText(info.talker, text)
+        }
+    }
+
+    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
         if (info.delayTime > 0) {
             thread(name = threadName, block = action)
         } else {
@@ -437,6 +481,73 @@ def patch_auto_open_red_packets(path: Path) -> None:
             ?: plain.find(xml)?.groupValues?.get(1).orEmpty()
     }
 ''',
+    )
+
+
+def patch_native_group_mentions(path: Path) -> None:
+    replace_once(
+        path,
+        "import org.json.JSONObject\n",
+        "import com.github.wekite.utils.strings.isGroupChatWxId\n"
+        "import org.json.JSONObject\n",
+    )
+    anchor = "    /** 发送文本消息 */\n"
+    replace_once(
+        path,
+        anchor,
+        '''    private val mentionMemberId = Regex("[A-Za-z0-9_.-]+(?:@openim)?")
+
+    internal fun sendGroupMentionText(toUser: String, text: String, memberWxId: String): Boolean {
+        if (!toUser.isGroupChatWxId || !mentionMemberId.matches(memberWxId)) {
+            WeLogger.w(TAG, "skipping group mention: missing or invalid member wxId")
+            return false
+        }
+        return try {
+            sendTextOrThrow(toUser, text, memberWxId).also { queued ->
+                if (!queued) WeLogger.w(TAG, "group mention was not queued")
+            }
+        } catch (e: Exception) {
+            // Do not silently downgrade an explicit mention to a plain-text message.
+            WeLogger.e(TAG, "failed to send native group mention", e)
+            false
+        }
+    }
+
+''' + anchor,
+    )
+    replace_once(
+        path,
+        "    fun sendTextOrThrow(toUser: String, text: String): Boolean {\n",
+        '''    fun sendTextOrThrow(toUser: String, text: String): Boolean =
+        sendTextOrThrow(toUser, text, null)
+
+    private fun sendTextOrThrow(toUser: String, text: String, mentionWxId: String?): Boolean {
+''',
+    )
+    replace_once(
+        path,
+        "        val msgObj = newSendMsgScene(toUser, text)\n",
+        '''        val msgObj = if (mentionWxId == null) newSendMsgScene(toUser, text)
+            else newMentionSendMsgScene(toUser, text, mentionWxId)
+''',
+    )
+    anchor = "    /** 发送文件消息 */\n"
+    replace_once(
+        path,
+        anchor,
+        '''    private fun newMentionSendMsgScene(toUser: String, text: String, memberWxId: String): Any {
+        val clazz = classNetSceneSendMsg.clazz
+            ?: throw IllegalStateException("NetSceneSendMsg class not resolved on this host")
+        // 8.0.81 merges this HashMap into the outgoing msgsource, like the native chat footer.
+        val ctor = clazz.getConstructor(
+            String::class.java, String::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Any::class.java, String::class.java
+        )
+        val source = hashMapOf("atuserlist" to "<![CDATA[$memberWxId]]>")
+        return ctor.newInstance(toUser, text, 1, 0, source, null)
+    }
+
+''' + anchor,
     )
 
 
@@ -1429,6 +1540,7 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
 
     patch_red_packet_settings(payment_dir / "RedPacketSettings.kt")
     patch_auto_open_red_packets(payment_dir / "AutoOpenRedPackets.kt")
+    patch_native_group_mentions(payment_dir.parent.parent / "api/core/WeMessageApi.kt")
     patch_red_packet_claim_timing(payment_dir / "AutoOpenRedPackets.kt")
     patch_display_red_packet_details(payment_dir / "DisplayRedPacketDetails.kt")
 
