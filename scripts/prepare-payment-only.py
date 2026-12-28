@@ -155,6 +155,95 @@ def patch_red_packet_settings(path: Path) -> None:
     ):
         replace_once(path, old, old + new)
 
+    replace_once(
+        path,
+        "import com.github.wekite.features.items.AutomationKeywordRule\n",
+        "import com.github.wekite.features.items.AutomationKeywordMode\n"
+        "import com.github.wekite.features.items.AutomationKeywordRule\n",
+    )
+    replace_once(
+        path,
+        "import java.util.Calendar\n",
+        "import kotlinx.serialization.Transient\n"
+        "import java.util.concurrent.ConcurrentHashMap\n",
+    )
+    replace_once(
+        path,
+        '''    data class DelayRule(
+        val enabled: Boolean = true,
+        val baseMs: String = "500",
+        val randomRangeMs: String = "300"
+    )''',
+        '''    data class DelayRule(
+        val enabled: Boolean = false,
+        val baseMs: String = "0",
+        val randomRangeMs: String = "0"
+    )''',
+    )
+    replace_once(
+        path,
+        '''        fun isInActiveTime(now: Calendar = Calendar.getInstance()): Boolean = timeRange.matches(now)
+
+        fun matchesKeyword(text: String): Boolean = keyword.matches(text)
+''',
+        '''        fun isInActiveTime(): Boolean = !timeRange.enabled || timeRange.matches()
+
+        fun matchesKeyword(text: String): Boolean = !keyword.enabled ||
+            loadConfig().keywordMatchers.computeIfAbsent(keyword, ::KeywordMatcher).matches(text)
+''',
+    )
+    replace_once(
+        path,
+        '''        val groupMembers: Map<String, Map<String, RuleOverrides>> = emptyMap()
+    )
+''',
+        '''        val groupMembers: Map<String, Map<String, RuleOverrides>> = emptyMap()
+    ) {
+        // The config store replaces this snapshot (and its matchers) when settings change.
+        @Transient
+        val keywordMatchers = ConcurrentHashMap<AutomationKeywordRule, KeywordMatcher>()
+    }
+
+    private class KeywordMatcher(private val rule: AutomationKeywordRule) {
+        private val strings = if (rule.mode == AutomationKeywordMode.STRING_LIST) {
+            rule.strings.map(String::trim).filter(String::isNotEmpty)
+        } else emptyList()
+        private val regex = if (rule.mode == AutomationKeywordMode.REGEX) {
+            runCatching { Regex(rule.regex) }.getOrNull()
+        } else null
+
+        fun matches(text: String): Boolean {
+            val matched = when (rule.mode) {
+                AutomationKeywordMode.STRING_LIST -> strings.any { text.contains(it) }
+                AutomationKeywordMode.REGEX -> regex?.containsMatchIn(text) ?: false
+            }
+            return matched != rule.exclude
+        }
+    }
+''',
+    )
+    anchor = '        val legacyDelayRange = WePrefs.getStringOrDef("red_packet_delay_random_range", "300")\n'
+    replace_once(
+        path,
+        anchor,
+        '''        val hasLegacyDelay = WePrefs.containsKey("red_packet_delay_custom") ||
+                WePrefs.containsKey("red_packet_delay_random_range")
+''' + anchor,
+    )
+    replace_once(
+        path,
+        '''                delay = DelayRule(
+                    enabled = true,
+                    baseMs = migratedDelayBase,
+                    randomRangeMs = legacyDelayRange
+                ),
+''',
+        '''                delay = if (hasLegacyDelay) {
+                    DelayRule(enabled = true, baseMs = migratedDelayBase, randomRangeMs = legacyDelayRange)
+                } else DelayRule(),
+''',
+    )
+
     anchor = "            val timeEditable = overriddenKeys == null || RuleKey.TIME_RANGE in overriddenKeys\n"
     replace_once(
         path,
@@ -194,11 +283,56 @@ def patch_auto_open_red_packets(path: Path) -> None:
             "import com.github.wekite.utils.serialization.getByPath\n",
         ),
         (
+            "import kotlin.concurrent.thread\n",
+            "import java.util.concurrent.Executors\n",
+        ),
+        (
             "        val headImg: String = \"\",\n",
-            "        val exclusiveRecipientToVerify: String?,\n",
+            "        val exclusiveRecipientToVerify: String?,\n"
+            "        val delayTime: Long,\n",
         ),
     ):
         replace_once(path, anchor, addition + anchor)
+
+    anchor = '    private val currentRedPacketMap = ConcurrentHashMap<String, RedPacketInfo>()\n'
+    replace_once(
+        path,
+        anchor,
+        anchor + '''    private val immediateRequestExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "RedPacketRequestWorker")
+    }
+
+    private val nativeUrlField = XmlField("nativeurl")
+    private val headImgField = XmlField("headimgurl")
+    private val senderTitleField = XmlField("sendertitle")
+''',
+    )
+    replace_once(
+        path,
+        '''            val msgInfo = MessageInfo.fromContentValues(values)
+            val talker = msgInfo.talker
+            val content = msgInfo.content
+            val isGroupChat = msgInfo.isInGroupChat
+            val sender = msgInfo.sender
+''',
+        '''            val rawTalker = values.getAsString("talker")
+            val rawContent = values.getAsString("content")
+            val rawIsSend = values.getAsInteger("isSend")
+            val fallback = if (rawTalker == null || rawContent == null || rawIsSend == null) {
+                MessageInfo.fromContentValues(values)
+            } else null
+            val talker = rawTalker ?: fallback?.talker.orEmpty()
+            val content = rawContent ?: fallback?.content.orEmpty()
+            val isSelfSender = (rawIsSend ?: fallback?.isSend ?: 0) != 0
+            val isGroupChat = talker.isGroupChatWxId
+            val sender = when {
+                isSelfSender -> WeApi.selfWxId
+                isGroupChat -> content.substringBefore(':')
+                else -> talker
+            }
+''',
+    )
+    replace_once(path, "if (msgInfo.isSelfSender &&", "if (isSelfSender &&")
 
     anchor = '            val nativeUrl = extractXmlParam(xmlContent, "nativeurl")\n'
     replace_once(
@@ -216,50 +350,612 @@ def patch_auto_open_red_packets(path: Path) -> None:
             } else null
             if (!canOpenForExclusiveRecipient(exclusiveRecipientToVerify)) return
 
-""" + anchor,
-    )
-    anchor = '            thread(name = "OpenRedPacketThread") {\n                try {\n'
-    replace_once(
-        path,
-        anchor,
-        anchor + """                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
-                        currentRedPacketMap.remove(sendId, info)
-                        return@thread
-                    }
+            val nativeUrl = nativeUrlField.read(xmlContent)
 """,
     )
-    anchor = "            currentRedPacketMap[sendId] = RedPacketInfo(\n"
-    replace_once(path, anchor, "            val info = RedPacketInfo(\n")
+    replace_once(path, 'extractXmlParam(xmlContent, "headimgurl")', 'headImgField.read(xmlContent)')
+    replace_once(path, 'extractXmlParam(xmlContent, "sendertitle")', 'senderTitleField.read(xmlContent)')
+
+    replace_once(
+        path,
+        '            thread(name = "OpenRedPacketThread") {\n                try {\n',
+        '''            dispatchRequest("OpenRedPacketThread", info) {
+                try {
+                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
+                        currentRedPacketMap.remove(sendId, info)
+                        return@dispatchRequest
+                    }
+''',
+    )
+    replace_once(
+        path,
+        "            currentRedPacketMap[sendId] = RedPacketInfo(\n",
+        "            val delayTime = settings.delayMillis()\n"
+        "            val info = RedPacketInfo(\n",
+    )
     anchor = "                headImg = headImg,\n"
     replace_once(
         path,
         anchor,
-        "                exclusiveRecipientToVerify = exclusiveRecipientToVerify,\n" + anchor,
+        "                exclusiveRecipientToVerify = exclusiveRecipientToVerify,\n"
+        "                delayTime = delayTime,\n" + anchor,
     )
-    anchor = "            val delayTime = settings.delayMillis()\n"
-    replace_once(path, anchor, "            currentRedPacketMap[sendId] = info\n\n" + anchor)
+    replace_once(
+        path,
+        '            val delayTime = settings.delayMillis()\n            WeLogger.i(TAG, "resolved delay:',
+        '            currentRedPacketMap[sendId] = info\n            WeLogger.i(TAG, "resolved delay:',
+    )
+    replace_once(
+        path,
+        '            thread(name = "ReceiveRedPacketThread") {\n',
+        '            dispatchRequest("ReceiveRedPacketThread", info) {\n',
+    )
     anchor = "                    val req = classReceiveLuckyMoney.clazz.createInstance(\n"
     replace_once(
         path,
         anchor,
         """                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
                         currentRedPacketMap.remove(sendId, info)
-                        return@thread
+                        return@dispatchRequest
                     }
 
 """ + anchor,
     )
-    anchor = "    private fun extractXmlParam(xml: String, tag: String): String {\n"
     replace_once(
         path,
-        anchor,
-        """    private fun canOpenForExclusiveRecipient(recipientToVerify: String?): Boolean {
+        r'''    private fun extractXmlParam(xml: String, tag: String): String {
+        val pattern = "<$tag><!\\[CDATA\\[(.*?)]]></$tag>".toRegex()
+        val match = pattern.find(xml)
+        if (match != null) return match.groupValues[1]
+        val patternSimple = "<$tag>(.*?)</$tag>".toRegex()
+        val matchSimple = patternSimple.find(xml)
+        return matchSimple?.groupValues?.get(1) ?: ""
+    }
+''',
+        r'''    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
+        if (info.delayTime > 0) {
+            thread(name = threadName, block = action)
+        } else {
+            immediateRequestExecutor.execute {
+                // Do not run queued work cleared on disable or superseded by another insert.
+                if (currentRedPacketMap[info.sendId] === info) action()
+            }
+        }
+    }
+
+    private fun canOpenForExclusiveRecipient(recipientToVerify: String?): Boolean {
         if (recipientToVerify == null) return true
         val selfWxId = runCatching { WeApi.selfWxId }.getOrNull()
         return !selfWxId.isNullOrBlank() && selfWxId == recipientToVerify
     }
 
-""" + anchor,
+    private class XmlField(tag: String) {
+        private val cdata = "<$tag><!\\[CDATA\\[(.*?)]]></$tag>".toRegex()
+        private val plain = "<$tag>(.*?)</$tag>".toRegex()
+
+        fun read(xml: String): String = cdata.find(xml)?.groupValues?.get(1)
+            ?: plain.find(xml)?.groupValues?.get(1).orEmpty()
+    }
+''',
+    )
+
+
+def patch_red_packet_claim_timing(path: Path) -> None:
+    replace_once(
+        path,
+        "import android.content.Context\n",
+        "import android.content.Context\n"
+        "import android.os.SystemClock\n"
+        "import android.util.AtomicFile\n",
+    )
+    replace_once(
+        path,
+        "import org.json.JSONObject\n",
+        "import com.github.wekite.utils.HostInfo\n"
+        "import org.json.JSONArray\n"
+        "import org.json.JSONObject\n"
+        "import java.io.File\n"
+        "import java.io.FileNotFoundException\n",
+    )
+    replace_once(
+        path,
+        "import java.util.concurrent.Executors\n",
+        "import java.util.concurrent.Executors\n"
+        "import java.util.concurrent.TimeUnit\n"
+        "import java.util.concurrent.atomic.AtomicReference\n",
+    )
+    replace_once(
+        path,
+        "    private val currentRedPacketMap = ConcurrentHashMap<String, RedPacketInfo>()\n",
+        "    private const val MAX_PENDING_PACKETS = 256\n"
+        "    private const val REQUEST_TIMEOUT_MS = 120_000L\n"
+        "    private val currentRedPacketMap = ConcurrentHashMap<String, RedPacketInfo>()\n",
+    )
+    replace_once(path, "private data class RedPacketInfo(", "private class RedPacketInfo(")
+    replace_once(
+        path,
+        "        val delayTime: Long,\n",
+        "        val delayTime: Long,\n"
+        "        val account: String?,\n"
+        "        val msgId: Long?,\n"
+        "        val t0: Long,\n",
+    )
+    replace_once(
+        path,
+        '''        val autoReply: String = ""
+    )
+
+    override fun onEnable() {
+        WeDatabaseListenerApi.addListener(this)
+''',
+        '''        val autoReply: String = ""
+    ) {
+        val receiveRequest = AtomicReference<Any?>()
+        @Volatile var openRequest: Any? = null
+        @Volatile var t1: Long? = null
+    }
+
+    override fun onEnable() {
+        RedPacketClaimTimings.prepare()
+        WeDatabaseListenerApi.addListener(this)
+''',
+    )
+    replace_once(
+        path,
+        '''            if (timingIdentifier.isNullOrEmpty() || sendId.isNullOrEmpty()) return@hookAfter
+
+            val info = currentRedPacketMap[sendId] ?: run {
+                WeLogger.e(TAG, "failed to find red packet in map (sendId=$sendId)")
+                return@hookAfter
+            }
+''',
+        '''            if (sendId.isNullOrEmpty()) return@hookAfter
+            val info = currentRedPacketMap[sendId] ?: return@hookAfter
+            val request = thisObject ?: return@hookAfter
+            if (!info.receiveRequest.compareAndSet(request, null)) return@hookAfter
+            if (timingIdentifier.isNullOrEmpty()) {
+                currentRedPacketMap.remove(sendId, info)
+                return@hookAfter
+            }
+''',
+    )
+    replace_once(
+        path,
+        '''                    WeNetSceneApi.sendNetScene(openReq)
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "failed to send open request", e)
+                    currentRedPacketMap.remove(sendId)
+''',
+        '''                    info.openRequest = openReq
+                    WeNetSceneApi.sendNetScene(openReq)
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "failed to send open request", e)
+                    currentRedPacketMap.remove(sendId, info)
+''',
+    )
+    replace_once(
+        path,
+        "        methodOpenOnGYNetEnd.hookAfter {\n",
+        '''        methodOpenOnGYNetEnd.hookBefore {
+            val t2 = SystemClock.elapsedRealtimeNanos()
+            val json = args[2] as? JSONObject ?: return@hookBefore
+            val sendId = json.optString("sendId")
+            val info = currentRedPacketMap[sendId] ?: return@hookBefore
+            if (thisObject == null || info.openRequest !== thisObject) return@hookBefore
+            if (json.optInt("retcode", -1) != 0 || json.optInt("receiveStatus", -1) != 2 ||
+                json.optInt("amount", 0) <= 0
+            ) return@hookBefore
+            val account = info.account ?: return@hookBefore
+            val t1 = info.t1 ?: return@hookBefore
+            RedPacketClaimTimings.record(account, sendId, info.msgId, info.t0, t1, t2)
+        }
+
+        methodOpenOnGYNetEnd.hookAfter {
+''',
+    )
+    replace_once(
+        path,
+        '            val info = currentRedPacketMap.remove(sendId) ?: return@hookAfter\n',
+        '''            val info = currentRedPacketMap[sendId] ?: return@hookAfter
+            if (thisObject == null || info.openRequest !== thisObject ||
+                !currentRedPacketMap.remove(sendId, info)
+            ) return@hookAfter
+''',
+    )
+    replace_once(
+        path,
+        '''            WeLogger.i(TAG, "detected red packet message; type=$type")
+            handleRedPacket(values)
+''',
+        '''            val t0 = SystemClock.elapsedRealtimeNanos()
+            WeLogger.i(TAG, "detected red packet message; type=$type")
+            handleRedPacket(values, t0)
+''',
+    )
+    replace_once(
+        path,
+        '    private fun handleRedPacket(values: ContentValues) {\n',
+        '    private fun handleRedPacket(values: ContentValues, t0: Long) {\n',
+    )
+    replace_once(
+        path,
+        '                delayTime = delayTime,\n',
+        '''                delayTime = delayTime,
+                account = runCatching { WeApi.selfWxId }.getOrNull()?.takeIf { it.isNotBlank() },
+                msgId = runCatching { values.getAsLong("msgId") }.getOrNull()?.takeIf { it > 0L },
+                t0 = t0,
+''',
+    )
+    replace_once(
+        path,
+        '            currentRedPacketMap[sendId] = info\n',
+        '            if (!trackPacket(info)) return\n',
+    )
+    replace_once(
+        path,
+        '''                    WeNetSceneApi.sendNetScene(req)
+                    WeLogger.i(TAG, "sent receive request (sendId=$sendId)")
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "failed to send receive request (sendId=$sendId)", e)
+''',
+        '''                    info.receiveRequest.set(req)
+                    info.t1 = SystemClock.elapsedRealtimeNanos()
+                    WeNetSceneApi.sendNetScene(req)
+                    WeLogger.i(TAG, "sent receive request (sendId=$sendId)")
+                } catch (e: Throwable) {
+                    currentRedPacketMap.remove(sendId, info)
+                    WeLogger.e(TAG, "failed to send receive request (sendId=$sendId)", e)
+''',
+    )
+    replace_once(
+        path,
+        '    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {\n',
+        '''    private fun trackPacket(info: RedPacketInfo): Boolean = synchronized(currentRedPacketMap) {
+        currentRedPacketMap[info.sendId]?.let { pending ->
+            val ageMs = TimeUnit.NANOSECONDS.toMillis(info.t0 - pending.t0)
+            if (ageMs - pending.delayTime <= REQUEST_TIMEOUT_MS) return@synchronized false
+            currentRedPacketMap.remove(info.sendId, pending)
+        }
+        if (currentRedPacketMap.size >= MAX_PENDING_PACKETS) {
+            currentRedPacketMap.values.minByOrNull { it.t0 }?.let {
+                currentRedPacketMap.remove(it.sendId, it)
+            }
+        }
+        currentRedPacketMap.putIfAbsent(info.sendId, info) == null
+    }
+
+    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
+''',
+    )
+    replace_once(
+        path,
+        '''                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
+                        currentRedPacketMap.remove(sendId, info)
+                        return@dispatchRequest
+                    }
+
+                    val req = classReceiveLuckyMoney.clazz.createInstance(
+''',
+        '''                    if (currentRedPacketMap[sendId] !== info) return@dispatchRequest
+                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
+                        currentRedPacketMap.remove(sendId, info)
+                        return@dispatchRequest
+                    }
+
+                    val req = classReceiveLuckyMoney.clazz.createInstance(
+''',
+    )
+    anchor = '        return true\n    }\n}\n'
+    replace_once(
+        path,
+        anchor,
+        anchor + '''
+internal object RedPacketClaimTimings {
+    private const val LIMIT = 256
+    private const val TAG = "RedPacketClaimTimings"
+    private data class Key(val account: String, val sendId: String)
+    private data class Entry(val msgId: Long, val enqueueMs: Long, val totalMs: Long)
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<Key, Entry>()
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "RedPacketTimingStore") }
+    private val file by lazy {
+        AtomicFile(File(HostInfo.application.filesDir, "wekite-red-packet-timings-v1.json"))
+    }
+    private var loadQueued = false
+    private var saveQueued = false
+    @Volatile var isLoaded = false
+        private set
+
+    fun prepare() = synchronized(lock) {
+        if (!loadQueued) {
+            loadQueued = true
+            worker.execute(::load)
+        }
+    }
+
+    fun afterLoad(action: () -> Unit) {
+        prepare()
+        worker.execute { action() }
+    }
+
+    fun record(account: String, sendId: String, msgId: Long?, t0: Long, t1: Long, t2: Long) {
+        if (t0 > t1 || t1 > t2) return
+        prepare()
+        val entry = Entry(msgId ?: 0L, TimeUnit.NANOSECONDS.toMillis(t1 - t0),
+            TimeUnit.NANOSECONDS.toMillis(t2 - t0))
+        synchronized(lock) {
+            val key = Key(account, sendId)
+            if (entries.containsKey(key)) return
+            entries[key] = entry
+            trim(entries)
+            if (!saveQueued) {
+                saveQueued = true
+                worker.execute(::save)
+            }
+        }
+    }
+
+    fun find(account: String, sendId: String?, msgId: Long?): Long? = synchronized(lock) {
+        if (sendId != null) return@synchronized entries[Key(account, sendId)]?.totalMs
+        if (msgId == null || msgId <= 0L) return@synchronized null
+        entries.entries.lastOrNull { (key, entry) -> key.account == account && entry.msgId == msgId }
+            ?.value?.totalMs
+    }
+
+    private fun trim(target: LinkedHashMap<Key, Entry>) {
+        while (target.size > LIMIT) target.remove(target.keys.first())
+    }
+
+    private fun load() {
+        val saved = LinkedHashMap<Key, Entry>()
+        try {
+            val json = JSONArray(file.readFully().toString(Charsets.UTF_8))
+            for (index in maxOf(0, json.length() - LIMIT) until json.length()) {
+                val row = json.optJSONArray(index) ?: continue
+                val account = row.optString(0)
+                val sendId = row.optString(1)
+                val enqueueMs = row.optLong(3, -1)
+                val totalMs = row.optLong(4, -1)
+                if (account.isNotBlank() && sendId.isNotBlank() && enqueueMs in 0L..totalMs) {
+                    saved.putIfAbsent(Key(account, sendId), Entry(row.optLong(2), enqueueMs, totalMs))
+                }
+            }
+        } catch (_: FileNotFoundException) {
+            // No completed claims have been saved yet.
+        } catch (e: Exception) {
+            WeLogger.e(TAG, "failed to read claim timings", e)
+        }
+        synchronized(lock) {
+            // Keep the first success even if a callback arrived before the disk read finished.
+            entries.forEach { (key, entry) -> saved.putIfAbsent(key, entry) }
+            trim(saved)
+            entries.clear()
+            entries.putAll(saved)
+            isLoaded = true
+        }
+    }
+
+    private fun save() {
+        val snapshot = synchronized(lock) {
+            saveQueued = false
+            LinkedHashMap(entries)
+        }
+        try {
+            val json = JSONArray()
+            snapshot.forEach { (key, entry) ->
+                json.put(JSONArray().put(key.account).put(key.sendId).put(entry.msgId)
+                    .put(entry.enqueueMs).put(entry.totalMs))
+            }
+            val output = file.startWrite()
+            try {
+                output.write(json.toString().toByteArray(Charsets.UTF_8))
+                file.finishWrite(output)
+            } catch (e: Exception) {
+                file.failWrite(output)
+                throw e
+            }
+        } catch (e: Exception) {
+            WeLogger.e(TAG, "failed to write claim timings", e)
+        }
+    }
+}
+''',
+    )
+
+
+def patch_display_red_packet_details(path: Path) -> None:
+    replace_once(
+        path,
+        "import android.view.View\n",
+        "import android.app.Activity\n"
+        "import android.os.Looper\n"
+        "import android.util.TypedValue\n"
+        "import android.view.Gravity\n"
+        "import android.view.View\n",
+    )
+    replace_once(
+        path,
+        "import android.widget.TextView\n",
+        "import android.widget.LinearLayout\n"
+        "import android.widget.TextView\n"
+        "import androidx.core.net.toUri\n",
+    )
+    replace_once(path, "import com.github.wekite.dexkit.dsl.dexClass\n", "")
+    replace_once(
+        path,
+        '''import com.github.wekite.utils.WeLogger
+import com.github.wekite.utils.reflection.BString
+import com.github.wekite.utils.reflection.int
+import org.json.JSONObject
+''',
+        '''import com.github.wekite.features.api.core.WeApi
+import com.github.wekite.utils.HostInfo
+import com.github.wekite.utils.WeLogger
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.util.WeakHashMap
+''',
+    )
+    replace_once(
+        path,
+        '''    private val classNetSceneOpenLuckyMoney by dexClass {
+        matcher {
+            usingStrings(
+                "MicroMsg.NetSceneOpenLuckyMoney",
+                "/cgi-bin/mmpay-bin/openwxhb"
+            )
+        }
+    }
+
+    private val classNetSceneLuckyMoneyDetail by dexClass {
+        matcher {
+            usingStrings(
+                "MicroMsg.NetSceneLuckyMoneyDetail",
+                "/cgi-bin/mmpay-bin/qrydetailwxhb"
+            )
+        }
+    }
+''',
+        '''    private const val TIMING_TAG = "wekite:packet-timing"
+    private const val STATS_TAG = "wekite:packet-stats"
+    private val bindings = WeakHashMap<Activity, Any>()
+''',
+    )
+    replace_once(
+        path,
+        '''        listOf(classNetSceneOpenLuckyMoney, classNetSceneLuckyMoneyDetail).forEach { dexClass ->
+            val method = dexClass.reflekt().firstMethod {
+                name = "onGYNetEnd"
+                parameters(int, BString, JSONObject::class.java)
+            }
+
+            method.hookBefore {
+                val jsonObject = args[2] as? JSONObject ?: return@hookBefore
+                runCatching {
+                    processRedPacketJson(jsonObject)
+                }.onFailure {
+                    WeLogger.e(TAG, "error processing red packet json response", it)
+                }
+            }
+        }
+''',
+        '''        if (HostInfo.versionName != "8.0.81") return
+        RedPacketClaimTimings.prepare()
+        val loader = HostInfo.application.classLoader
+        val model = Class.forName("com.tencent.mm.plugin.luckymoney.model.e1", false, loader)
+        val detailFields = DetailFields { model.detailField(it) }
+        // The swipe activities inherit these binders. Both cached and fetched details use them.
+        for ((activityName, binderName) in listOf(
+            "LuckyMoneyDetailUI" to "q8", "LuckyMoneyNewDetailUI" to "v8"
+        )) {
+            val owner = Class.forName("com.tencent.mm.plugin.luckymoney.ui.$activityName", false, loader)
+            val title = owner.detailField("x")
+            val titleContainer = owner.detailField("A")
+            owner.getDeclaredMethod(binderName, model).hookAfter {
+                val activity = thisObject as? Activity ?: return@hookAfter
+                val detail = args[0] ?: return@hookAfter
+                // Both native binders run on the UI thread; never change the view tree off it.
+                if (Looper.myLooper() != Looper.getMainLooper()) return@hookAfter
+                val nativeTitle = title.get(activity) as? TextView
+                val anchor = (titleContainer.get(activity) as? View) ?: nativeTitle ?: return@hookAfter
+                bindDetails(activity, detail, detailFields, anchor, nativeTitle)
+            }
+        }
+''',
+    )
+    source = path.read_text(encoding="utf-8")
+    prefix = '    private fun processRedPacketJson(jsonObject: JSONObject) {\n'
+    _, found, tail = source.partition(prefix)
+    if source.count(prefix) != 1 or not tail.endswith('    }\n}\n'):
+        raise SystemExit(f"Could not locate red packet JSON writer in {path}")
+    replace_once(
+        path,
+        found + tail,
+        '''    private fun Class<*>.detailField(name: String): Field =
+        getDeclaredField(name).apply { isAccessible = true }
+
+    private class DetailFields(field: (String) -> Field) {
+        val sendId = field("n")
+        val receivedCount = field("r")
+        val receivedAmount = field("s")
+        val totalCount = field("t")
+        val totalAmount = field("u")
+
+        fun stats(detail: Any): String? {
+            val amount = totalAmount.getLong(detail)
+            val count = totalCount.getInt(detail)
+            if (amount <= 0L && count <= 0) return null
+            val received = receivedAmount.getLong(detail)
+            val remaining = amount - received
+            return buildString {
+                append("金额:").append(received / 100.0).append('/').append(amount / 100.0).append("元\\n")
+                append("数量:").append(receivedCount.getLong(detail)).append('/').append(count)
+                if (remaining > 0) append("\\n剩余:").append(remaining / 100.0).append("元")
+            }
+        }
+    }
+
+    private fun bindDetails(activity: Activity, detail: Any, fields: DetailFields, anchor: View, style: TextView?) {
+        val parent = anchor.parent as? LinearLayout ?: return
+        if (parent.orientation != LinearLayout.VERTICAL) return
+        val token = Any()
+        bindings[activity] = token
+        // The native title container can be GONE. Add siblings without touching its text or visibility.
+        setDetailLine(parent, anchor, style, STATS_TAG, fields.stats(detail))
+
+        val intent = activity.intent
+        val sendId = (fields.sendId.get(detail) as? String)?.takeIf { it.isNotBlank() }
+            ?: intent?.getStringExtra("key_sendid")?.takeIf { it.isNotBlank() }
+            ?: intent?.getStringExtra("key_native_url")?.toUri()?.takeIf { it.isHierarchical }
+                ?.getQueryParameter("sendid")?.takeIf { it.isNotBlank() }
+        val msgId = intent?.getLongExtra("key_msgid", 0L)?.takeIf { it > 0L }
+        val account = runCatching { WeApi.selfWxId }.getOrNull()?.takeIf { it.isNotBlank() }
+        val loaded = RedPacketClaimTimings.isLoaded
+        val elapsed = account?.let { RedPacketClaimTimings.find(it, sendId, msgId) }
+        setDetailLine(parent, anchor, style, TIMING_TAG, elapsed?.let { "自动领取耗时：$it ms" })
+
+        if (account == null || (sendId == null && msgId == null) || loaded) return
+        val activityRef = WeakReference(activity)
+        val anchorRef = WeakReference(anchor)
+        val styleRef = WeakReference(style)
+        // If the initial read is in flight, refresh only this binding when it completes.
+        RedPacketClaimTimings.afterLoad {
+            activityRef.get()?.runOnUiThread {
+                val current = activityRef.get() ?: return@runOnUiThread
+                if (!isActive || current.isDestroyed || bindings[current] !== token ||
+                    runCatching { WeApi.selfWxId }.getOrNull() != account
+                ) return@runOnUiThread
+                val currentAnchor = anchorRef.get() ?: return@runOnUiThread
+                val currentParent = currentAnchor.parent as? LinearLayout ?: return@runOnUiThread
+                val stored = RedPacketClaimTimings.find(account, sendId, msgId)
+                setDetailLine(currentParent, currentAnchor, styleRef.get(), TIMING_TAG,
+                    stored?.let { "自动领取耗时：$it ms" })
+            }
+        }
+    }
+
+    private fun setDetailLine(parent: LinearLayout, anchor: View, style: TextView?, tag: String, text: String?) {
+        val existing = parent.findViewWithTag<TextView>(tag)
+        if (text == null) {
+            if (existing != null) parent.removeView(existing)
+            return
+        }
+        val line = existing ?: TextView(parent.context).apply {
+            this.tag = tag
+            gravity = Gravity.CENTER
+            if (style != null) {
+                setTextColor(style.textColors)
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, style.textSize)
+            }
+            val params = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT)
+            parent.addView(this, parent.indexOfChild(anchor) + 1, params)
+        }
+        line.text = text
+    }
+}
+''',
     )
 
 
@@ -733,6 +1429,8 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
 
     patch_red_packet_settings(payment_dir / "RedPacketSettings.kt")
     patch_auto_open_red_packets(payment_dir / "AutoOpenRedPackets.kt")
+    patch_red_packet_claim_timing(payment_dir / "AutoOpenRedPackets.kt")
+    patch_display_red_packet_details(payment_dir / "DisplayRedPacketDetails.kt")
 
     # Fail loudly if any of the patched edits above damaged the module-settings
     # entry points, instead of silently shipping an APK whose button does nothing.
