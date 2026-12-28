@@ -1212,6 +1212,71 @@ def patch_video_to_voice(root: Path) -> None:
     features = root / "app/src/main/java/com/github/wekite/features"
     install_source(features / "items/chat", "VideoToVoice.kt")
 
+    service = features / "api/core/WeServiceApi.kt"
+    replace_once(
+        service,
+        '    private val methodVideoPathFeatureServiceRestoreMp4Path by dexMethod() // formerly VideoInfoStorage\n',
+        '    private val methodVideoPathFeatureServiceRestoreMp4Path by dexMethod() // formerly VideoInfoStorage\n'
+        '    private val methodVideoLogicResetRecv by dexMethod(allowFailure = true) {\n'
+        '        matcher {\n'
+        '            modifiers(Modifier.STATIC)\n'
+        '            paramCount(1)\n'
+        '            returnType = "boolean"\n'
+        '            usingEqStrings("MicroMsg.VideoLogic", "resetMsgRecv fileName : ")\n'
+        '        }\n'
+        '    }\n',
+    )
+    replace_once(
+        service,
+        '''    fun getVideoMp4PathFromMsgInfo(msgInfo: MessageInfo): String {
+        return methodVideoPathFeatureServiceRestoreMp4Path.method.invoke(
+            videoPathFeatureService, msgInfo.imagePath!!
+        ) as String
+    }
+''',
+        '''    private fun videoFileNames(imagePath: String): List<String> {
+        val trimmed = imagePath.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val baseName = trimmed.substringAfterLast('/').substringAfterLast('\\\\')
+        return listOf(
+            baseName,
+            trimmed,
+            baseName.removeSuffix(".mp4"),
+            trimmed.removeSuffix(".mp4"),
+            "$baseName.mp4",
+            "$trimmed.mp4"
+        ).filter { it.isNotBlank() }.distinct()
+    }
+
+    fun getVideoMp4PathFromMsgInfo(msgInfo: MessageInfo): String {
+        val imagePath = msgInfo.imagePath?.trim().orEmpty()
+        if (imagePath.isEmpty()) return ""
+        val service = runCatching { videoPathFeatureService }.getOrNull() ?: return ""
+        for (candidate in videoFileNames(imagePath)) {
+            val path = runCatching {
+                methodVideoPathFeatureServiceRestoreMp4Path.method.invoke(service, candidate) as? String
+            }.getOrNull()
+            if (!path.isNullOrBlank() && java.io.File(path).isFile) return path
+        }
+        return ""
+    }
+
+    fun requestVideoDownload(msgInfo: MessageInfo): Boolean {
+        val imagePath = msgInfo.imagePath?.trim().orEmpty()
+        if (imagePath.isEmpty() || methodVideoLogicResetRecv.isPlaceholder) return false
+        val method = runCatching { methodVideoLogicResetRecv.method }.getOrNull() ?: return false
+        if (!Modifier.isStatic(method.modifiers)) return false
+        for (name in videoFileNames(imagePath)) {
+            val started = runCatching {
+                method.invoke(null, name) as? Boolean ?: false
+            }.getOrDefault(false)
+            if (started) return true
+        }
+        return false
+    }
+''',
+    )
+
     menu = features / "api/ui/WeChatMessageContextMenuApi.kt"
     replace_once(
         menu,
