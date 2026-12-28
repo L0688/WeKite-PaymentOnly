@@ -981,6 +981,12 @@ internal object RedPacketClaimTimings {
 
 
 def patch_display_red_packet_details(path: Path) -> None:
+    replace_once(path, "import java.time.LocalDate\nimport java.time.LocalDateTime\n", "")
+    replace_once(
+        path,
+        "    private val methodOnBindListView by dexMethod {",
+        "    private val methodOnBindListView by dexMethod(allowFailure = true) {",
+    )
     replace_once(
         path,
         "import android.view.View\n",
@@ -1040,6 +1046,54 @@ import java.util.WeakHashMap
     )
     replace_once(
         path,
+        '''    override fun onEnable() {
+        methodOnBindListView.hookAfter {''',
+        '''    private val secondsFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    private val millisFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
+    private val receiveTimePattern = Regex("[1-9][0-9]{9}([0-9]{3}|[.][0-9]{1,9})?")
+
+    private fun formatReceiveTime(raw: String): String? {
+        val value = raw.trim()
+        if (!receiveTimePattern.matches(value)) return null
+        // WeChat normally sends whole seconds. Never imply sub-second precision for those.
+        val seconds = value.take(10).toLong()
+        val fraction = value.drop(10).removePrefix(".").take(3).padEnd(3, '0').toLong()
+        val time = Instant.ofEpochMilli(seconds * 1000L + fraction).atZone(ZoneId.systemDefault())
+        return (if (value.length == 10) secondsFormat else millisFormat).format(time)
+    }
+
+    private fun hookLegacyRows() {
+        if (methodOnBindListView.isPlaceholder) return
+        methodOnBindListView.hookAfter {''',
+    )
+    replace_once(
+        path,
+        '''                val timestamp = getTimestampFromRecord(record) ?: return@runCatching
+
+                val instant = Instant.ofEpochMilli(timestamp)
+                val localDateTime = LocalDateTime.ofInstant(instant, ZoneId.systemDefault())
+                val localDate = localDateTime.toLocalDate()
+                val today = LocalDate.now()
+                val pattern = when {
+                    localDate == today -> "HH:mm:ss"
+                    localDate.year == today.year -> "M月d日 HH:mm:ss"
+                    else -> "yyyy年M月d日 HH:mm:ss"
+                }
+                val formatter = DateTimeFormatter.ofPattern(pattern)
+                textView.text = localDateTime.format(formatter)''',
+        '''                val raw = getTimestampFromRecord(record) ?: return@runCatching
+                textView.text = formatReceiveTime(raw) ?: return@runCatching''',
+    )
+    replace_once(path, "getTimestampFromRecord(record: Any): Long?", "getTimestampFromRecord(record: Any): String?")
+    replace_once(
+        path,
+        '''            if (str.length == 10 && str.all { it.isDigit() }) {
+                return str.toLongOrNull()?.times(1000)
+            }''',
+        '''            if (receiveTimePattern.matches(str)) return str''',
+    )
+    replace_once(
+        path,
         '''        listOf(classNetSceneOpenLuckyMoney, classNetSceneLuckyMoneyDetail).forEach { dexClass ->
             val method = dexClass.reflekt().firstMethod {
                 name = "onGYNetEnd"
@@ -1056,9 +1110,46 @@ import java.util.WeakHashMap
             }
         }
 ''',
-        '''        if (HostInfo.versionName != "8.0.81") return
+        '''    }
+
+    // 8.0.81: the two adapters bind record.d.g (receiveTime) to the same time view.
+    private fun hookReceiveTimes(loader: ClassLoader, adapter: String, item: String) {
+        val ui = "com.tencent.mm.plugin.luckymoney.ui"
+        val (binder, record, timeView) = runCatching {
+            val holder = loader.loadClass("p16.s0")
+            val binder = loader.loadClass("$ui.$adapter").getDeclaredMethod(
+                "h", holder, loader.loadClass("p16.c"), Integer.TYPE, Integer.TYPE,
+                Boolean::class.javaPrimitiveType!!, List::class.java
+            )
+            Triple(binder, loader.loadClass("$ui.$item").detailField("d"), holder.getMethod("p", Integer.TYPE))
+        }.getOrElse {
+            WeLogger.e(TAG, "cannot resolve red packet row $adapter", it)
+            return
+        }
+        val receiveTime = runCatching { record.type.detailField("g") }.getOrElse {
+            WeLogger.e(TAG, "cannot resolve red packet receiveTime", it)
+            return
+        }
+        binder.hookAfter {
+            if (Looper.myLooper() != Looper.getMainLooper()) return@hookAfter
+            val holder = args[0] ?: return@hookAfter
+            val row = args[1]?.takeIf { record.declaringClass.isInstance(it) } ?: return@hookAfter
+            runCatching {
+                val detail = record.get(row) ?: return@runCatching
+                val raw = receiveTime.get(detail) as? String ?: return@runCatching
+                val text = formatReceiveTime(raw) ?: return@runCatching
+                val view = timeView.invoke(holder, 2131379879) as? TextView ?: return@runCatching
+                view.text = text
+            }.onFailure { WeLogger.e(TAG, "error binding red packet receiveTime", it) }
+        }
+    }
+
+    override fun onEnable() {
+        if (HostInfo.versionName != "8.0.81") return hookLegacyRows()
         RedPacketClaimTimings.prepare()
         val loader = HostInfo.application.classLoader
+        hookReceiveTimes(loader, "t3", "p3")
+        hookReceiveTimes(loader, "t7", "p7")
         val model = Class.forName("com.tencent.mm.plugin.luckymoney.model.e1", false, loader)
         val detailFields = DetailFields { model.detailField(it) }
         // The swipe activities inherit these binders. Both cached and fetched details use them.
