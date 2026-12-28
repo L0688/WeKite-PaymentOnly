@@ -25,7 +25,7 @@ The `聊天` category additionally exposes a `视频转语音` switch. Long-pres
 - Filters the KSP-generated feature registry to the exact category `红包与支付`, while always keeping the `API` category so shared services (e.g. `WeSettingsInjector`, `WeChatInputBarApi`) stay registered and the module settings entry inside WeChat keeps working. The `VideoToVoice` chat action is explicitly kept in the registry.
 - Adds the `VideoToVoice` switch under `聊天`, the `转语音` video context-menu action, automatic WeChat-internal video download for uncached videos, and a native Rust MP4-to-SILK audio extractor built on the upstream `audio_utils` decoder.
 - Extends `WeMessageApi.sendVoice` to support the five-argument `VoiceLogic.setVoice` signature used by WeChat 8.0.81.
-- With `红包页面详情` enabled, both WeChat 8.0.81 detail lists show each claim's local date and time (`yyyy-MM-dd HH:mm:ss`). When `receiveTime` includes milliseconds, the display includes `.SSS`. The separate `自动领取耗时` measures elapsed time, not the claim timestamp.
+- With `红包页面详情` enabled, both WeChat 8.0.81 detail screens show `发出时间` and each claim's local date and time (`yyyy-MM-dd HH:mm:ss`). The send time comes from the original chat message's `createTime` and is hidden when the message cannot be matched to the packet. `自动领取耗时` remains a duration in milliseconds.
 - Keeps supporting database/message/network/contact APIs, LSPosed entry points, Gradle modules, and submodules required by those features.
 - Keeps the upstream default application ID `com.github.wekite` and the upstream `BuildConfig.TAG` (`WeKite`) unchanged; only the visible app name (`WeKite 红包与支付`) distinguishes the payment-only build.
 - Keeps the upstream module settings category list and adds `红包与支付` if it is missing.

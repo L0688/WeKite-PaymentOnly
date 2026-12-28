@@ -327,10 +327,6 @@ def patch_auto_open_red_packets(path: Path) -> None:
             "import com.github.wekite.utils.serialization.getByPath\n",
         ),
         (
-            "import kotlin.concurrent.thread\n",
-            "import java.util.concurrent.Executors\n",
-        ),
-        (
             "        val headImg: String = \"\",\n",
             "        val sender: String,\n"
             "        val exclusiveRecipientToVerify: String?,\n"
@@ -339,11 +335,17 @@ def patch_auto_open_red_packets(path: Path) -> None:
     ):
         replace_once(path, anchor, addition + anchor)
 
+    replace_once(
+        path,
+        "import kotlin.concurrent.thread\n",
+        "import java.util.concurrent.Executors\n"
+        "import java.util.concurrent.ScheduledThreadPoolExecutor\n",
+    )
     anchor = '    private val currentRedPacketMap = ConcurrentHashMap<String, RedPacketInfo>()\n'
     replace_once(
         path,
         anchor,
-        anchor + '''    private val immediateRequestExecutor = Executors.newSingleThreadExecutor { runnable ->
+        anchor + '''    private val requestWorker = ScheduledThreadPoolExecutor(1) { runnable ->
         Thread(runnable, "RedPacketRequestWorker")
     }
 
@@ -403,8 +405,15 @@ def patch_auto_open_red_packets(path: Path) -> None:
 
     replace_once(
         path,
-        '            thread(name = "OpenRedPacketThread") {\n                try {\n',
-        '''            dispatchRequest("OpenRedPacketThread", info) {
+        '''            WeLogger.i(
+                TAG,
+                "unpack request finished, sending open request ($sendId)"
+            )
+
+            thread(name = "OpenRedPacketThread") {
+                try {
+''',
+        '''            dispatchRequest(info) {
                 try {
                     if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
                         currentRedPacketMap.remove(sendId, info)
@@ -414,6 +423,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
     )
     replace_once(
         path,
+        '            WeLogger.i(TAG, "detected red packet (sendId=$sendId)")\n\n'
         "            currentRedPacketMap[sendId] = RedPacketInfo(\n",
         "            val delayTime = settings.delayMillis()\n"
         "            val info = RedPacketInfo(\n",
@@ -428,13 +438,26 @@ def patch_auto_open_red_packets(path: Path) -> None:
     )
     replace_once(
         path,
-        '            val delayTime = settings.delayMillis()\n            WeLogger.i(TAG, "resolved delay:',
-        '            currentRedPacketMap[sendId] = info\n            WeLogger.i(TAG, "resolved delay:',
-    )
-    replace_once(
-        path,
-        '            thread(name = "ReceiveRedPacketThread") {\n',
-        '            dispatchRequest("ReceiveRedPacketThread", info) {\n',
+        '''            val delayTime = settings.delayMillis()
+            WeLogger.i(TAG, "resolved delay: ${delayTime}ms (sendId=$sendId)")
+
+            thread(name = "ReceiveRedPacketThread") {
+                try {
+                    if (delayTime > 0) {
+                        WeLogger.i(TAG, "started delaying for ${delayTime}ms (sendId=$sendId)")
+                        Thread.sleep(delayTime)
+                    }
+
+                    WeLogger.i(
+                        TAG,
+                        "delay ended, preparing to send receive request (sendId=$sendId)"
+                    )
+
+''',
+        '''            currentRedPacketMap[sendId] = info
+            dispatchRequest(info, delayTime) {
+                try {
+''',
     )
     anchor = "                    val req = classReceiveLuckyMoney.clazz.createInstance(\n"
     replace_once(
@@ -474,15 +497,13 @@ def patch_auto_open_red_packets(path: Path) -> None:
         return matchSimple?.groupValues?.get(1) ?: ""
     }
 ''',
-        r'''    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
-        if (info.delayTime > 0) {
-            thread(name = threadName, block = action)
-        } else {
-            immediateRequestExecutor.execute {
-                // Do not run queued work cleared on disable or superseded by another insert.
-                if (currentRedPacketMap[info.sendId] === info) action()
-            }
+        r'''    private fun dispatchRequest(info: RedPacketInfo, delayMs: Long = 0L, action: () -> Unit) {
+        val task = Runnable {
+            // A queued request may have been disabled or superseded while waiting.
+            if (currentRedPacketMap[info.sendId] === info) action()
         }
+        if (delayMs > 0L) requestWorker.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+        else requestWorker.execute(task)
     }
 
     private fun canOpenForExclusiveRecipient(recipientToVerify: String?): Boolean {
@@ -499,6 +520,11 @@ def patch_auto_open_red_packets(path: Path) -> None:
             ?: plain.find(xml)?.groupValues?.get(1).orEmpty()
     }
 ''',
+    )
+    replace_once(
+        path,
+        "        currentRedPacketMap.clear()\n",
+        "        currentRedPacketMap.clear()\n        requestWorker.queue.clear()\n",
     )
 
 
@@ -709,12 +735,20 @@ def patch_red_packet_claim_timing(path: Path) -> None:
         val receiveRequest = AtomicReference<Any?>()
         @Volatile var openRequest: Any? = null
         @Volatile var t1: Long? = null
+        @Volatile var openPrepNs = 0L
     }
 
     override fun onEnable() {
         RedPacketClaimTimings.prepare()
+        requestWorker.prestartCoreThread()
         WeDatabaseListenerApi.addListener(this)
 ''',
+    )
+    replace_once(
+        path,
+        "        methodReceiveOnGYNetEnd.hookAfter {\n",
+        "        methodReceiveOnGYNetEnd.hookAfter {\n"
+        "            val callbackNs = SystemClock.elapsedRealtimeNanos()\n",
     )
     replace_once(
         path,
@@ -743,10 +777,19 @@ def patch_red_packet_claim_timing(path: Path) -> None:
                     currentRedPacketMap.remove(sendId)
 ''',
         '''                    info.openRequest = openReq
+                    info.openPrepNs = SystemClock.elapsedRealtimeNanos() - callbackNs
                     WeNetSceneApi.sendNetScene(openReq)
                 } catch (e: Throwable) {
                     WeLogger.e(TAG, "failed to send open request", e)
                     currentRedPacketMap.remove(sendId, info)
+''',
+    )
+    replace_once(
+        path,
+        '                "grabbed red packet ¥$displayAmount (sendId=$sendId, talker=${info.talker})"\n',
+        '''                "grabbed red packet ¥$displayAmount (sendId=$sendId, talker=${info.talker}, " +
+                    "receivePrepUs=${info.t1?.let { TimeUnit.NANOSECONDS.toMicros(it - info.t0) }}, " +
+                    "configuredDelayMs=${info.delayTime}, openPrepUs=${TimeUnit.NANOSECONDS.toMicros(info.openPrepNs)})"
 ''',
     )
     replace_once(
@@ -784,7 +827,6 @@ def patch_red_packet_claim_timing(path: Path) -> None:
             handleRedPacket(values)
 ''',
         '''            val t0 = SystemClock.elapsedRealtimeNanos()
-            WeLogger.i(TAG, "detected red packet message; type=$type")
             handleRedPacket(values, t0)
 ''',
     )
@@ -817,15 +859,15 @@ def patch_red_packet_claim_timing(path: Path) -> None:
         '''                    info.receiveRequest.set(req)
                     info.t1 = SystemClock.elapsedRealtimeNanos()
                     WeNetSceneApi.sendNetScene(req)
-                    WeLogger.i(TAG, "sent receive request (sendId=$sendId)")
                 } catch (e: Throwable) {
                     currentRedPacketMap.remove(sendId, info)
                     WeLogger.e(TAG, "failed to send receive request (sendId=$sendId)", e)
 ''',
     )
+    anchor = '    private fun dispatchRequest(info: RedPacketInfo, delayMs: Long = 0L, action: () -> Unit) {\n'
     replace_once(
         path,
-        '    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {\n',
+        anchor,
         '''    private fun trackPacket(info: RedPacketInfo): Boolean = synchronized(currentRedPacketMap) {
         currentRedPacketMap[info.sendId]?.let { pending ->
             val ageMs = TimeUnit.NANOSECONDS.toMillis(info.t0 - pending.t0)
@@ -840,26 +882,7 @@ def patch_red_packet_claim_timing(path: Path) -> None:
         currentRedPacketMap.putIfAbsent(info.sendId, info) == null
     }
 
-    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
-''',
-    )
-    replace_once(
-        path,
-        '''                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
-                        currentRedPacketMap.remove(sendId, info)
-                        return@dispatchRequest
-                    }
-
-                    val req = classReceiveLuckyMoney.clazz.createInstance(
-''',
-        '''                    if (currentRedPacketMap[sendId] !== info) return@dispatchRequest
-                    if (!canOpenForExclusiveRecipient(info.exclusiveRecipientToVerify)) {
-                        currentRedPacketMap.remove(sendId, info)
-                        return@dispatchRequest
-                    }
-
-                    val req = classReceiveLuckyMoney.clazz.createInstance(
-''',
+''' + anchor,
     )
     anchor = '        return true\n    }\n}\n'
     replace_once(
@@ -917,6 +940,10 @@ internal object RedPacketClaimTimings {
         if (msgId == null || msgId <= 0L) return@synchronized null
         entries.entries.lastOrNull { (key, entry) -> key.account == account && entry.msgId == msgId }
             ?.value?.totalMs
+    }
+
+    fun messageId(account: String, sendId: String): Long? = synchronized(lock) {
+        entries[Key(account, sendId)]?.msgId?.takeIf { it > 0L }
     }
 
     private fun trim(target: LinkedHashMap<Key, Entry>) {
@@ -1012,6 +1039,8 @@ import com.github.wekite.utils.reflection.int
 import org.json.JSONObject
 ''',
         '''import com.github.wekite.features.api.core.WeApi
+import com.github.wekite.features.api.core.WeDatabaseApi
+import com.github.wekite.features.api.core.models.MessageType
 import com.github.wekite.utils.HostInfo
 import com.github.wekite.utils.WeLogger
 import java.lang.ref.WeakReference
@@ -1040,6 +1069,7 @@ import java.util.WeakHashMap
     }
 ''',
         '''    private const val TIMING_TAG = "wekite:packet-timing"
+    private const val SENT_TAG = "wekite:packet-sent"
     private const val STATS_TAG = "wekite:packet-stats"
     private val bindings = WeakHashMap<Activity, Any>()
 ''',
@@ -1049,18 +1079,32 @@ import java.util.WeakHashMap
         '''    override fun onEnable() {
         methodOnBindListView.hookAfter {''',
         '''    private val secondsFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    private val millisFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
     private val receiveTimePattern = Regex("[1-9][0-9]{9}([0-9]{3}|[.][0-9]{1,9})?")
+
+    private fun formatTime(time: Instant): String = secondsFormat.format(time.atZone(ZoneId.systemDefault()))
 
     private fun formatReceiveTime(raw: String): String? {
         val value = raw.trim()
         if (!receiveTimePattern.matches(value)) return null
-        // WeChat normally sends whole seconds. Never imply sub-second precision for those.
-        val seconds = value.take(10).toLong()
-        val fraction = value.drop(10).removePrefix(".").take(3).padEnd(3, '0').toLong()
-        val time = Instant.ofEpochMilli(seconds * 1000L + fraction).atZone(ZoneId.systemDefault())
-        return (if (value.length == 10) secondsFormat else millisFormat).format(time)
+        // Seconds, fractional seconds and millisecond timestamps share the same first ten digits.
+        return formatTime(Instant.ofEpochSecond(value.take(10).toLong()))
     }
+
+    private fun sentTime(msgId: Long, sendId: String): String? = runCatching {
+        // 8.0.81 narrows key_packet_create_time to Int. Read the original message timestamp instead.
+        WeDatabaseApi.rawQuery("SELECT createTime, type, content FROM message WHERE msgId = ?", arrayOf(msgId))
+            .use { cursor ->
+                if (!cursor.moveToFirst() || MessageType.fromCode(cursor.getInt(1))?.isRedPacket != true) return@use null
+                val created = cursor.getLong(0)
+                if (created !in 1000000000000L..9999999999999L) return@use null
+                // A swipe can leave the previous message ID in the activity intent.
+                val url = cursor.getString(2).orEmpty().substringAfter("<nativeurl>", "")
+                    .substringBefore("</nativeurl>", "").trim().removeSurrounding("<![CDATA[", "]]>")
+                    .replace("&amp;", "&").toUri()
+                if (!url.isHierarchical || url.getQueryParameter("sendid") != sendId) return@use null
+                formatTime(Instant.ofEpochMilli(created))
+            }
+    }.onFailure { WeLogger.e(TAG, "error reading red packet send time", it) }.getOrNull()
 
     private fun hookLegacyRows() {
         if (methodOnBindListView.isPlaceholder) return
@@ -1221,13 +1265,18 @@ import java.util.WeakHashMap
         val loaded = RedPacketClaimTimings.isLoaded
         val elapsed = account?.let { RedPacketClaimTimings.find(it, sendId, msgId) }
         setDetailLine(parent, anchor, style, TIMING_TAG, elapsed?.let { "自动领取耗时：$it ms" })
+        setDetailLine(parent, anchor, style, SENT_TAG, null)
 
-        if (account == null || (sendId == null && msgId == null) || loaded) return
+        if (account == null || (sendId == null && (msgId == null || loaded))) return
         val activityRef = WeakReference(activity)
         val anchorRef = WeakReference(anchor)
         val styleRef = WeakReference(style)
-        // If the initial read is in flight, refresh only this binding when it completes.
+        // Resolve the original message off the UI thread and refresh only this binding.
         RedPacketClaimTimings.afterLoad {
+            val sent = sendId?.let { id ->
+                val originalId = RedPacketClaimTimings.messageId(account, id) ?: msgId
+                originalId?.let { sentTime(it, id) }
+            }
             activityRef.get()?.runOnUiThread {
                 val current = activityRef.get() ?: return@runOnUiThread
                 if (!isActive || current.isDestroyed || bindings[current] !== token ||
@@ -1238,6 +1287,8 @@ import java.util.WeakHashMap
                 val stored = RedPacketClaimTimings.find(account, sendId, msgId)
                 setDetailLine(currentParent, currentAnchor, styleRef.get(), TIMING_TAG,
                     stored?.let { "自动领取耗时：$it ms" })
+                setDetailLine(currentParent, currentAnchor, styleRef.get(), SENT_TAG,
+                    sent?.let { "发出时间：$it" })
             }
         }
     }
