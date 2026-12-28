@@ -249,6 +249,46 @@ def patch_red_packet_settings(path: Path) -> None:
         '''                    supportingText = { Text($$"#$#：领取金额；#@#：群聊 @ 发包人") },
 ''',
     )
+    replace_once(
+        path,
+        "import androidx.compose.material3.OutlinedTextField\n",
+        "import androidx.compose.material3.OutlinedTextField\n"
+        "import androidx.compose.material3.Switch\n",
+    )
+    replace_once(
+        path,
+        '''    data class ReplyRule(
+        val enabled: Boolean = false,
+        val text: String = ""
+    )''',
+        '''    data class ReplyRule(
+        val enabled: Boolean = false,
+        val text: String = "",
+        val skipSelfSent: Boolean = false
+    )''',
+    )
+    anchor = "            if (rules.autoReply.enabled) {\n"
+    replace_once(
+        path,
+        anchor,
+        anchor + '''                ListItem(
+                    colors = dialogListItemColors(),
+                    headlineContent = { Text("自己发的红包不回复") },
+                    trailingContent = {
+                        Switch(
+                            checked = rules.autoReply.skipSelfSent,
+                            enabled = replyEditable,
+                            onCheckedChange = {
+                                onChange(
+                                    RuleKey.AUTO_REPLY,
+                                    rules.copy(autoReply = rules.autoReply.copy(skipSelfSent = it))
+                                )
+                            }
+                        )
+                    }
+                )
+''',
+    )
 
     anchor = "            val timeEditable = overriddenKeys == null || RuleKey.TIME_RANGE in overriddenKeys\n"
     replace_once(
@@ -419,6 +459,14 @@ def patch_auto_open_red_packets(path: Path) -> None:
     )
     replace_once(
         path,
+        '                autoReply = settings.autoReply.text.takeIf { settings.autoReply.enabled }.orEmpty()\n',
+        '''                autoReply = settings.autoReply.takeIf {
+                    it.enabled && !(it.skipSelfSent && isSelfSender)
+                }?.text.orEmpty()
+''',
+    )
+    replace_once(
+        path,
         r'''    private fun extractXmlParam(xml: String, tag: String): String {
         val pattern = "<$tag><!\\[CDATA\\[(.*?)]]></$tag>".toRegex()
         val match = pattern.find(xml)
@@ -436,7 +484,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
             val groupName = if (mentionSender && info.sender.isNotBlank()) {
                 WeDatabaseApi.getGroupMemberDisplayName(info.talker, info.sender)
             } else ""
-            val name = groupName.ifBlank { info.nickName }.ifBlank {
+            val name = groupName.ifBlank {
                 info.sender.takeIf { it.isNotBlank() }?.let(WeDatabaseApi::getDisplayName).orEmpty()
             }.ifBlank { "发包人" }
             if (mentionSender) "@$name\u2005" else name
