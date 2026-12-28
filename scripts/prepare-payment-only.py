@@ -1237,10 +1237,18 @@ def patch_video_to_voice(root: Path) -> None:
     )
     replace_once(
         messages,
-        '            val setVoiceResult = if (setVoiceMethod.parameterCount == 4) {',
-        '''            val setVoiceResult = if (setVoiceMethod.parameterCount == 5) {
+        '''            val setVoiceResult = if (setVoiceMethod.parameterCount == 4) {
+                setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0, null)
+            } else {
+                setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0)
+            } as? Boolean ?: false''',
+        '''            val setVoiceResult = (if (setVoiceMethod.parameterCount == 5) {
                 setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0, null, "")
-            } else if (setVoiceMethod.parameterCount == 4) {''',
+            } else if (setVoiceMethod.parameterCount == 4) {
+                setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0, null)
+            } else {
+                setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0)
+            }) as? Boolean ?: false''',
     )
     replace_once(
         messages,
