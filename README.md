@@ -16,11 +16,15 @@ This repository prepares the pinned WeKite source for a separate LSPosed module 
 
 ## Included features
 
-The category has five registered features: automatic red-packet opening, automatic transfer acceptance, historical red-packet scanning, red-packet details, and allowing receipt of self-sent red packets in private chats. The supporting `RedPacketSettings.kt` and `TransferSettings.kt` files are also checked by the patch script.
+The `红包与支付` category has five registered features: automatic red-packet opening, automatic transfer acceptance, historical red-packet scanning, red-packet details, and allowing receipt of self-sent red packets in private chats. The supporting `RedPacketSettings.kt` and `TransferSettings.kt` files are also checked by the patch script.
+
+The `聊天` category additionally exposes a `视频转语音` switch. When enabled, long-pressing a video message adds a `转语音` action that extracts the video audio, encodes it as WeChat SILK voice messages, and sends it to the current chat. Videos longer than 60 seconds are split into multiple voice messages.
 
 ## What the patch does
 
-- Filters the KSP-generated feature registry to the exact category `红包与支付`, while always keeping the `API` category so shared services (e.g. `WeSettingsInjector`, `WeChatInputBarApi`) stay registered and the module settings entry inside WeChat keeps working.
+- Filters the KSP-generated feature registry to the exact category `红包与支付`, while always keeping the `API` category so shared services (e.g. `WeSettingsInjector`, `WeChatInputBarApi`) stay registered and the module settings entry inside WeChat keeps working. The `VideoToVoice` chat action is explicitly kept in the registry.
+- Adds the `VideoToVoice` switch under `聊天`, the `转语音` video context-menu action, and a native Rust MP4-to-SILK audio extractor built on the upstream `audio_utils` decoder.
+- Extends `WeMessageApi.sendVoice` to support the five-argument `VoiceLogic.setVoice` signature used by WeChat 8.0.81.
 - Keeps the payment feature implementations unchanged.
 - Keeps supporting database/message/network/contact APIs, LSPosed entry points, Gradle modules, and submodules required by those features.
 - Keeps the upstream default application ID `com.github.wekite` and the upstream `BuildConfig.TAG` (`WeKite`) unchanged; only the visible app name (`WeKite 红包与支付`) distinguishes the payment-only build.

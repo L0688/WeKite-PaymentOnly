@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Prepare the pinned WeKite source as a payment-category-only LSPosed module.
+"""Prepare the WeKite payment build with an optional video-to-voice action.
 
-This keeps upstream payment feature implementations and shared runtime APIs intact.
-The KSP-generated feature registry is filtered to the exact category "红包与支付";
-non-payment features are therefore not registered or exposed in module settings.
+The KSP feature registry keeps payment features, shared APIs and VideoToVoice.
 
 Module entry points (MainActivity, SettingsActivity, HomePager, FeaturesPager,
 WeSettingsInjector, TransparentActivity, WeStartActivityApi, ModuleLoader,
@@ -1177,6 +1175,91 @@ import java.util.WeakHashMap
     )
 
 
+def install_source(directory: Path, name: str) -> None:
+    target = directory / name
+    if target.exists():
+        raise SystemExit(f"Refusing to overwrite upstream source: {target}")
+    target.write_bytes(Path(__file__).with_name(name).read_bytes())
+
+
+def patch_video_encoder(native: Path) -> None:
+    install_source(native, "video_voice.rs")
+    replace_once(native / "lib.rs", "mod audio_utils;", "mod audio_utils;\nmod video_voice;")
+    audio = native / "audio_utils.rs"
+    # Reuse the upstream MP4 demuxer, downmix and SILK encoder. Let the video
+    # action drain PCM incrementally without changing the existing converter API.
+    replace_once(
+        audio,
+        'pub fn any_to_pcm_mono(path: &str) -> Result<(Vec<i16>, u32)> {',
+        '''pub fn any_to_pcm_mono(path: &str) -> Result<(Vec<i16>, u32)> {
+    decode_mono(path, |_, _| Ok(()))
+}
+
+pub fn decode_mono(
+    path: &str, mut consume: impl FnMut(&mut Vec<i16>, u32) -> Result<()>,
+) -> Result<(Vec<i16>, u32)> {''',
+    )
+    replace_once(audio, '        let channels = spec.channels().count();',
+                 '''        let channels = spec.channels().count();
+        if channels == 0 || !(8000..=192000).contains(&sample_rate) {
+            bail!("Invalid audio format");
+        }''')
+    replace_once(audio, '    }\n\n    Ok((samples, sample_rate))',
+                 '        consume(&mut samples, sample_rate)?;\n    }\n\n    Ok((samples, sample_rate))')
+
+
+def patch_video_to_voice(root: Path) -> None:
+    features = root / "app/src/main/java/com/github/wekite/features"
+    install_source(features / "items/chat", "VideoToVoice.kt")
+
+    menu = features / "api/ui/WeChatMessageContextMenuApi.kt"
+    replace_once(
+        menu,
+        '        val onClick: (View, ChattingContext, MessageInfo) -> Unit\n    )',
+        '        val onClick: (View, ChattingContext, MessageInfo) -> Unit,\n'
+        '        val showModuleSuffix: Boolean = true\n    )',
+    )
+    replace_once(menu, 'addMenuItem.invoke(item.id, "${item.text} [K]", item.drawable)',
+                 'addMenuItem.invoke(item.id, if (item.showModuleSuffix) "${item.text} [K]" else item.text, item.drawable)')
+
+    messages = features / "api/core/WeMessageApi.kt"
+    # 8.0.81 adds a nullable quoted message and a source string to VoiceLogic.
+    replace_once(
+        messages,
+        '            parameterCount { it == 3 || it == 4 }\n'
+        '            parameters {\n'
+        '                it[0] == BString && it[1].typeMatches(int) && it[2].typeMatches(int)\n',
+        '''            parameterCount { it in 3..5 }
+            parameters {
+                it.size in 3..5 && it[0] == BString && it[1].typeMatches(int) && it[2].typeMatches(int) &&
+                    (it.size < 5 || (it[3] == classMsgInfo.clazz && it[4] == BString))
+''',
+    )
+    replace_once(
+        messages,
+        '            val setVoiceResult = if (setVoiceMethod.parameterCount == 4) {',
+        '''            val setVoiceResult = if (setVoiceMethod.parameterCount == 5) {
+                setVoiceMethod.invoke(setVoiceReceiver, fileName, finalDurationMs, 0, null, "")
+            } else if (setVoiceMethod.parameterCount == 4) {''',
+    )
+    replace_once(
+        messages,
+        '\n            if (!copyFileViaVfs(path, destFullPath)) return false\n',
+        '\n            if (!copyFileViaVfs(path, destFullPath)) error("VFS copy failed")\n',
+    )
+    # Keep the upstream fallback compatible with the same five-argument method.
+    replace_once(
+        messages,
+        '''            if (target.parameterCount == 4) {
+                target.invoke(null, partialPath, actualDuration, 0, null)''',
+        '''            if (target.parameterCount == 5) {
+                target.invoke(null, partialPath, actualDuration, 0, null, "")
+            } else if (target.parameterCount == 4) {
+                target.invoke(null, partialPath, actualDuration, 0, null)''',
+    )
+    patch_video_encoder(root / "app/src/main/rust/wekit-native/src")
+
+
 def verify_entry_points_intact(root: Path) -> None:
     for relative in PRESERVED_ENTRY_FILES:
         path = root / relative
@@ -1244,7 +1327,7 @@ def main() -> None:
             .filterIsInstance<KSClassDeclaration>()
             .toList()
 
-        // In the independent build, only expose features assigned to the requested category.
+        // Allow just the video action from chat, not the entire chat category.
         // Category "API" is always kept: shared services (e.g. WeSettingsInjector,
         // WeChatInputBarApi) live there and payment features plus the module settings
         // entry point depend on them. If no payment feature is registered, the generated
@@ -1264,7 +1347,8 @@ def main() -> None:
                 val categoriesArg = annotation.arguments.firstOrNull { it.name?.asString() == "categories" }
                 val categories = categoriesArg?.value as? List<*> ?: emptyList<Any>()
                 val categoryNames = categories.mapNotNull { it as? String }
-                requestedCategory in categoryNames ||
+                symbol.qualifiedName?.asString() == "$PACKAGE_NAME.features.items.chat.VideoToVoice" ||
+                    requestedCategory in categoryNames ||
                     categoryNames.any { it in alwaysIncludedCategories }
             }
         }
@@ -1653,6 +1737,7 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     patch_auto_open_red_packets(payment_dir / "AutoOpenRedPackets.kt")
     patch_payment_replies(payment_dir)
     patch_native_group_mentions(payment_dir.parent.parent / "api/core/WeMessageApi.kt")
+    patch_video_to_voice(root)
     patch_red_packet_claim_timing(payment_dir / "AutoOpenRedPackets.kt")
     patch_display_red_packet_details(payment_dir / "DisplayRedPacketDetails.kt")
 
