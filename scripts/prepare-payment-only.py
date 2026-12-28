@@ -1192,13 +1192,16 @@ def patch_video_encoder(native: Path) -> None:
         audio,
         'pub fn any_to_pcm_mono(path: &str) -> Result<(Vec<i16>, u32)> {',
         '''pub fn any_to_pcm_mono(path: &str) -> Result<(Vec<i16>, u32)> {
-    decode_mono(path, |_, _| Ok(()))
+    decode_mono(path, false, |_, _| Ok(()))
 }
 
 pub fn decode_mono(
-    path: &str, mut consume: impl FnMut(&mut Vec<i16>, u32) -> Result<()>,
+    path: &str, strict: bool, mut consume: impl FnMut(&mut Vec<i16>, u32) -> Result<()>,
 ) -> Result<(Vec<i16>, u32)> {''',
     )
+    # Don't send a partial voice message when the MP4 reader fails mid-stream.
+    replace_once(audio, '            Ok(None) => break,\n            Err(_) => break,',
+                 '            Ok(None) => break,\n            Err(e) if strict => return Err(e.into()),\n            Err(_) => break,')
     replace_once(audio, '        let channels = spec.channels().count();',
                  '''        let channels = spec.channels().count();
         if channels == 0 || !(8000..=192000).contains(&sample_rate) {
@@ -1211,6 +1214,7 @@ pub fn decode_mono(
 def patch_video_to_voice(root: Path) -> None:
     features = root / "app/src/main/java/com/github/wekite/features"
     install_source(features / "items/chat", "VideoToVoice.kt")
+    install_source(features / "items/chat", "VideoAudioDecoder.kt")
 
     service = features / "api/core/WeServiceApi.kt"
     replace_once(

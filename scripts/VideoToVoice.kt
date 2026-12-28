@@ -1,20 +1,37 @@
 package com.github.wekite.features.items.chat
 
+import android.content.Context
 import android.os.SystemClock
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Mic
+import com.github.wekite.features.api.core.WeDatabaseApi
 import com.github.wekite.features.api.core.WeMessageApi
 import com.github.wekite.features.api.core.WeServiceApi
+import com.github.wekite.features.api.core.models.IWeContact
 import com.github.wekite.features.api.core.models.MessageInfo
 import com.github.wekite.features.api.core.models.MessageType
 import com.github.wekite.features.api.ui.WeChatMessageContextMenuApi
 import com.github.wekite.features.core.Feature
 import com.github.wekite.features.core.SwitchFeature
+import com.github.wekite.ui.content.AlertDialogContent
+import com.github.wekite.ui.content.SingleContactSelector
 import com.github.wekite.ui.utils.ExtensionIcon
+import com.github.wekite.ui.utils.showComposeDialog
 import com.github.wekite.utils.WeLogger
 import com.github.wekite.utils.android.runOnUiThread
 import com.github.wekite.utils.android.showToast
 import com.github.wekite.utils.fs.KnownPaths
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -23,7 +40,7 @@ import java.util.concurrent.atomic.AtomicLong
 @Feature(
     name = "视频转语音",
     categories = ["聊天"],
-    description = "长按视频消息时添加「转语音」选项，提取视频音频并作为语音发送"
+    description = "长按视频消息选择「转语音」，发送到当前聊天、其他联系人或群聊"
 )
 object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsProvider {
 
@@ -51,7 +68,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         isSupported = { msg ->
             msg.type == MessageType.VIDEO || msg.type == MessageType.MICRO_VIDEO
         },
-        onClick = { _, _, msg -> enqueue(msg) },
+        onClick = { view, _, msg -> chooseRecipient(view.context, msg) },
         showModuleSuffix = false
     )
 
@@ -65,14 +82,70 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         WeChatMessageContextMenuApi.removeProvider(this)
     }
 
-    private fun enqueue(msgInfo: MessageInfo) {
-        val talker = msgInfo.talker.takeIf { it.isNotBlank() }
-        if (talker == null) {
-            toast("无法确定当前聊天")
+    private fun chooseRecipient(context: Context, msg: MessageInfo) {
+        showComposeDialog(context) {
+            var choosing by remember { mutableStateOf(false) }
+            var contacts by remember { mutableStateOf<List<IWeContact>?>(null) }
+            if (choosing) {
+                LaunchedEffect(Unit) {
+                    try {
+                        val loaded = withContext(Dispatchers.IO) {
+                            (WeDatabaseApi.getFriends() + WeDatabaseApi.getGroups())
+                                .filter { it.wxId.isNotBlank() && it.wxId != msg.talker }
+                                .distinctBy { it.wxId }
+                        }
+                        if (loaded.isEmpty()) {
+                            toast("没有可选的其他联系人或群聊")
+                            choosing = false
+                        } else {
+                            contacts = loaded
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        WeLogger.e(TAG, "load recipients failed", e)
+                        toast("无法加载联系人和群聊")
+                        choosing = false
+                    }
+                }
+            }
+            val recipients = contacts
+            if (choosing && recipients != null) {
+                SingleContactSelector(
+                    title = "发送语音给",
+                    contacts = recipients,
+                    initialSelectedWxId = null,
+                    onDismiss = onDismiss
+                ) { recipient ->
+                    onDismiss()
+                    enqueue(msg, recipient)
+                }
+            } else {
+                AlertDialogContent(
+                    title = { Text("转语音") },
+                    text = {
+                        if (choosing) Text("正在加载联系人和群聊…") else Column {
+                            TextButton(onClick = {
+                                onDismiss()
+                                enqueue(msg, msg.talker)
+                            }) { Text("发送到当前聊天") }
+                            TextButton(onClick = { choosing = true }) { Text("选择其他联系人或群聊") }
+                        }
+                    },
+                    dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+                )
+            }
+        }
+    }
+
+    private fun enqueue(msgInfo: MessageInfo, recipient: String) {
+        if (!isActive) return
+        if (recipient.isBlank()) {
+            toast("无法确定接收人")
             return
         }
 
-        val key = "$talker:${msgInfo.id}:${msgInfo.serverId}"
+        val key = "${msgInfo.talker}:${msgInfo.id}:${msgInfo.serverId}:$recipient"
         if (!pending.add(key)) {
             toast("该视频正在转换为语音")
             return
@@ -81,7 +154,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         toast("正在处理视频…")
         worker.execute {
             try {
-                convertAndSend(msgInfo, talker)
+                convertAndSend(msgInfo, recipient)
             } catch (t: Throwable) {
                 WeLogger.e(TAG, "video to voice failed", t)
                 toast("视频转语音失败：${t.message ?: "未知错误"}")
@@ -91,7 +164,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         }
     }
 
-    private fun convertAndSend(msgInfo: MessageInfo, talker: String) {
+    private fun convertAndSend(msgInfo: MessageInfo, recipient: String) {
         if (!isActive) return
 
         val baseDir = File(KnownPaths.moduleCache.toFile(), "video-voice")
@@ -110,21 +183,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
             val readyVideoPath = obtainVideo(msgInfo, workDir) ?: return
             if (!isActive) return
             toast("正在提取视频音频…")
-            val totalMs = runCatching { encodeVideo(readyVideoPath, workDir.absolutePath) }
-                .onFailure { WeLogger.e(TAG, "native encodeVideo failed", it) }
-                .getOrDefault(0)
-            if (totalMs <= 0) {
-                toast("提取音频失败，视频可能没有声音")
-                return
-            }
-
-            val parts = workDir.listFiles { file ->
-                file.isFile && file.name.endsWith(".silk")
-            }?.sortedBy { it.nameWithoutExtension.toIntOrNull() ?: Int.MAX_VALUE }.orEmpty()
-            if (parts.isEmpty()) {
-                toast("未生成语音文件")
-                return
-            }
+            val (totalMs, parts) = extractAudio(readyVideoPath, workDir) ?: return
             WeLogger.i(TAG, "encoded ${totalMs}ms into ${parts.size} voice part(s)")
 
             var sent = 0
@@ -138,7 +197,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
                 val durationMs = if (rawDuration > 0) rawDuration else MAX_VOICE_MS
 
                 val ok = runCatching {
-                    WeMessageApi.sendVoice(talker, file.absolutePath, durationMs)
+                    WeMessageApi.sendVoice(recipient, file.absolutePath, durationMs)
                 }.onFailure { WeLogger.e(TAG, "sendVoice failed for part $index", it) }.getOrDefault(false)
 
                 if (!ok) {
@@ -158,6 +217,57 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    private data class VoiceParts(val totalMs: Int, val files: List<File>)
+
+    private fun encodeParts(input: String, directory: File): VoiceParts? {
+        check(directory.mkdir()) { "无法创建语音目录" }
+        val totalMs = try {
+            encodeVideo(input, directory.absolutePath)
+        } catch (e: Exception) {
+            WeLogger.e(TAG, "native encoding failed: ${directory.name}", e)
+            return null
+        }
+        if (totalMs <= 0) return null
+        val count = (totalMs - 1) / MAX_VOICE_MS + 1
+        val files = List(count) { File(directory, "$it.silk") }
+        if (files.any { !it.isFile || it.length() <= 10L }) return null
+        return VoiceParts(totalMs, files)
+    }
+
+    private fun extractAudio(path: String, workDir: File): VoiceParts? {
+        encodeParts(path, File(workDir, "native"))?.let { return it }
+        if (!isActive) return null
+        WeLogger.w(TAG, "native extraction failed, trying Android audio tracks")
+        val tracks = try {
+            VideoAudioDecoder.audioTracks(path)
+        } catch (e: Exception) {
+            WeLogger.e(TAG, "cannot read video tracks", e)
+            toast("无法读取视频音轨，请检查视频文件是否完整")
+            return null
+        }
+        if (tracks.isEmpty()) {
+            toast("未检测到音轨")
+            return null
+        }
+        val wav = File(workDir, "audio.wav")
+        var decoded = false
+        for (track in tracks) {
+            if (!isActive) return null
+            try {
+                VideoAudioDecoder.decode(path, track, wav) { isActive }
+                if (!isActive) return null
+                decoded = true
+                encodeParts(wav.absolutePath, File(workDir, "track-$track"))?.let { return it }
+            } catch (e: Exception) {
+                WeLogger.e(TAG, "Android audio track $track failed", e)
+            } finally {
+                wav.delete()
+            }
+        }
+        if (isActive) toast(if (decoded) "语音编码失败" else "检测到音轨，但音频解码失败")
+        return null
     }
 
     private fun obtainVideo(msgInfo: MessageInfo, workDir: File): String? {

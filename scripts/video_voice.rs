@@ -27,7 +27,7 @@ fn encode_video(input: &str, directory: &Path) -> Result<i32> {
         Ok(())
     };
 
-    let (tail, rate) = decode_mono(input, |samples, rate| {
+    let (tail, rate) = decode_mono(input, true, |samples, rate| {
         let limit = rate as usize * 60;
         while samples.len() >= limit {
             write_part(&samples[..limit], rate)?;

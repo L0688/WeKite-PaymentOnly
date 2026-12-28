@@ -18,7 +18,7 @@ This repository prepares the pinned WeKite source for a separate LSPosed module 
 
 The `红包与支付` category has five registered features: automatic red-packet opening, automatic transfer acceptance, historical red-packet scanning, red-packet details, and allowing receipt of self-sent red packets in private chats. The supporting `RedPacketSettings.kt` and `TransferSettings.kt` files are also checked by the patch script.
 
-The `聊天` category additionally exposes a `视频转语音` switch. When enabled, long-pressing a video message adds a `转语音` action that automatically triggers WeChat's internal video download when the video is not cached, extracts the video audio, encodes it as WeChat SILK voice messages, and sends it to the current chat. Videos longer than 60 seconds are split into multiple voice messages.
+The `聊天` category additionally exposes a `视频转语音` switch. Long-press a video and choose `转语音`, then send to the current chat or select and confirm another contact or group. The module downloads uncached videos through WeChat, extracts the audio, and splits it into SILK voice messages of up to 60 seconds each. If native extraction fails, it tries the audio tracks with Android's system decoder. Canceling the recipient dialog sends nothing.
 
 ## What the patch does
 
