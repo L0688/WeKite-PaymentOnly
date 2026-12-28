@@ -352,9 +352,6 @@ def patch_auto_open_red_packets(path: Path) -> None:
     private val nativeUrlField = XmlField("nativeurl")
     private val headImgField = XmlField("headimgurl")
     private val senderTitleField = XmlField("sendertitle")
-''' + r'''    private val replyPlaceholder = Regex(
-        listOf("#@#", "#\$#", "\$amount", "¥").joinToString("|") { Regex.escape(it) }
-    )
 ''',
     )
     replace_once(
@@ -455,7 +452,10 @@ def patch_auto_open_red_packets(path: Path) -> None:
     replace_once(
         path,
         '                WeMessageApi.sendText(info.talker, reply.replace("¥", "¥$displayAmount"))\n',
-        '                sendAutoReply(reply, info, displayAmount)\n',
+        '''                sendPaymentAutoReply(
+                    reply, info.talker, info.sender, displayAmount.toString(), legacyYuanMarker = true
+                )
+''',
     )
     replace_once(
         path,
@@ -476,35 +476,7 @@ def patch_auto_open_red_packets(path: Path) -> None:
         return matchSimple?.groupValues?.get(1) ?: ""
     }
 ''',
-        r'''    private fun sendAutoReply(template: String, info: RedPacketInfo, displayAmount: Double) {
-        val mentionSender = info.talker.isGroupChatWxId && "#@#" in template
-        val amount = displayAmount.toString()
-        val hasAmountPlaceholder = "#\$#" in template || "\$amount" in template
-        val senderLabel by lazy(LazyThreadSafetyMode.NONE) {
-            val groupName = if (mentionSender && info.sender.isNotBlank()) {
-                WeDatabaseApi.getGroupMemberDisplayName(info.talker, info.sender)
-            } else ""
-            val name = groupName.ifBlank {
-                info.sender.takeIf { it.isNotBlank() }?.let(WeDatabaseApi::getDisplayName).orEmpty()
-            }.ifBlank { "发包人" }
-            if (mentionSender) "@$name\u2005" else name
-        }
-        val text = replyPlaceholder.replace(template) { match ->
-            when (match.value) {
-                "#@#" -> senderLabel
-                "#\$#", "\$amount" -> amount
-                // Keep the old standalone currency marker only in legacy templates.
-                else -> if (hasAmountPlaceholder) match.value else "¥$amount"
-            }
-        }
-        if (mentionSender) {
-            WeMessageApi.sendGroupMentionText(info.talker, text, info.sender)
-        } else {
-            WeMessageApi.sendText(info.talker, text)
-        }
-    }
-
-    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
+        r'''    private fun dispatchRequest(threadName: String, info: RedPacketInfo, action: () -> Unit) {
         if (info.delayTime > 0) {
             thread(name = threadName, block = action)
         } else {
@@ -529,6 +501,93 @@ def patch_auto_open_red_packets(path: Path) -> None:
             ?: plain.find(xml)?.groupValues?.get(1).orEmpty()
     }
 ''',
+    )
+
+
+def patch_payment_replies(payment_dir: Path) -> None:
+    transfers = payment_dir / "AutoAcceptTransfers.kt"
+    for path in (transfers, payment_dir / "AutoOpenRedPackets.kt"):
+        replace_once(path, "import com.github.wekite.features.api.core.WeMessageApi\n", "")
+    replace_once(
+        payment_dir / "TransferSettings.kt",
+        'supportingText = { Text($$"使用 $amount 表示转账金额") }',
+        'supportingText = { Text($$"#$#：转账金额；#@#：群聊 @ 转账人，私聊显示姓名") }',
+    )
+    replace_once(
+        transfers,
+        '''                WePaymentApi.confirmTransfer(transferMsg.transactionId, transferMsg.transferId, payerUsername, transferMsg.invalidTime)
+                WeLogger.i(TAG, "called WePaymentApi.confirmTransfer")
+
+                if (rules.autoReply.enabled) {
+                    WeMessageApi.sendText(
+                        msgInfo.talker,
+                        rules.autoReply.text.replace(transferMsg.feedesc, transferMsg.feedesc)
+                    )
+                }
+''',
+        '''                val submitted = WePaymentApi.confirmTransfer(
+                    transferMsg.transactionId, transferMsg.transferId, payerUsername, transferMsg.invalidTime
+                )
+                if (!submitted) return@thread
+                WeLogger.i(TAG, "called WePaymentApi.confirmTransfer")
+
+                if (rules.autoReply.enabled) {
+                    val amount = totalFeeCents?.takeIf { it > 0L }?.let { BigDecimal.valueOf(it, 2).toPlainString() }
+                    sendPaymentAutoReply(rules.autoReply.text, msgInfo.talker, payerUsername, amount)
+                }
+''',
+    )
+    (payment_dir / "PaymentAutoReply.kt").write_text(
+        r'''package com.github.wekite.features.items.payment
+
+import com.github.wekite.features.api.core.WeDatabaseApi
+import com.github.wekite.features.api.core.WeMessageApi
+import com.github.wekite.utils.WeLogger
+import com.github.wekite.utils.strings.isGroupChatWxId
+
+private val replyPlaceholder = Regex(
+    listOf("#@#", "#\$#", "\$amount", "¥").joinToString("|") { Regex.escape(it) }
+)
+
+internal fun sendPaymentAutoReply(
+    template: String,
+    talker: String,
+    sender: String,
+    amount: String?,
+    legacyYuanMarker: Boolean = false
+) {
+    if (template.isBlank()) return
+    val hasAmountPlaceholder = "#\$#" in template || "\$amount" in template
+    if (hasAmountPlaceholder && amount == null) {
+        WeLogger.w("PaymentAutoReply", "skipping reply: amount unavailable")
+        return
+    }
+    val mentionSender = talker.isGroupChatWxId && "#@#" in template
+    val senderLabel by lazy(LazyThreadSafetyMode.NONE) {
+        val groupName = if (mentionSender && sender.isNotBlank()) {
+            WeDatabaseApi.getGroupMemberDisplayName(talker, sender)
+        } else ""
+        val name = groupName.ifBlank {
+            sender.takeIf { it.isNotBlank() }?.let(WeDatabaseApi::getDisplayName).orEmpty()
+        }.ifBlank { if (legacyYuanMarker) "发包人" else "转账人" }
+        if (mentionSender) "@$name\u2005" else name
+    }
+    val text = replyPlaceholder.replace(template) { match ->
+        when (match.value) {
+            "#@#" -> senderLabel
+            "#\$#", "\$amount" -> amount.orEmpty()
+            // Only old red-packet templates treat a bare currency symbol as an amount.
+            else -> if (legacyYuanMarker && !hasAmountPlaceholder) "¥$amount" else match.value
+        }
+    }
+    if (mentionSender) {
+        WeMessageApi.sendGroupMentionText(talker, text, sender)
+    } else {
+        WeMessageApi.sendText(talker, text)
+    }
+}
+''',
+        encoding="utf-8",
     )
 
 
@@ -1317,13 +1376,18 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     WeHomeScreenPopupMenuApi.IMenuItemsProvider {
 
     private const val MENU_ITEM_ID = 0x574B4554
+    private val settingsIconId by lazy {
+        val host = HostInfo.application
+        host.resources.getIdentifier("icons_outlined_setting", "drawable", host.packageName)
+    }
 
     override fun getMenuItems(param: HookParam): List<WeHomeScreenPopupMenuApi.MenuItem> =
         listOf(
             WeHomeScreenPopupMenuApi.MenuItem(
                 id = MENU_ITEM_ID,
                 text = "模块设置",
-                drawable = createWhiteSettingsIcon(HostInfo.application),
+                hostIconResId = settingsIconId,
+                drawable = settingsIcon(HostInfo.application),
                 onClick = {
                     val context = HostInfo.application
                     val intent = Intent(context, SettingsActivity::class.java).apply {
@@ -1342,7 +1406,17 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         WeHomeScreenPopupMenuApi.removeProvider(this)
     }
 
-    // 自绘白色齿轮图标，按 24dp 生成并留透明边距，匹配微信原生菜单图标视觉大小。
+    private fun settingsIcon(context: Context): Drawable {
+        if (settingsIconId != 0) {
+            context.getDrawable(settingsIconId)?.mutate()?.let {
+                it.setTint(Color.WHITE)
+                return it
+            }
+        }
+        return createWhiteSettingsIcon(context)
+    }
+
+    // Fallback for hosts without the outlined settings resource.
     private fun createWhiteSettingsIcon(context: Context): Drawable {
         val dm = context.resources.displayMetrics
         val sizePx = (24f * dm.density).roundToInt()
@@ -1395,11 +1469,8 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         encoding="utf-8",
     )
 
-    # Patch WeHomeScreenPopupMenuApi: after getView returns the row view, if the
-    # row belongs to one of our items, set our white icon directly on its
-    # ImageView. This avoids relying on the transient ImageView.setImageResource
-    # hook and on the (fake, possibly negative) resId, so the icon shows even when
-    # the host skips setImageResource for our row.
+    # Let the host bind the same row as its built-in actions. Only replace the
+    # drawable for the white tint or the fallback; never resize recycled views.
     popup_menu_api = (
         root
         / "app/src/main/java/com/github/wekite/features/api/ui/WeHomeScreenPopupMenuApi.kt"
@@ -1412,8 +1483,14 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     )
     replace_once(
         popup_menu_api,
-        "import java.util.concurrent.CopyOnWriteArrayList\n",
-        "import java.util.concurrent.CopyOnWriteArrayList\nimport kotlin.math.roundToInt\n",
+        "        val text: String, val drawable: Drawable,\n",
+        "        val text: String, val drawable: Drawable,\n"
+        "        val hostIconResId: Int = 0,\n",
+    )
+    replace_once(
+        popup_menu_api,
+        "                            item.fakeResId,\n",
+        "                            item.hostIconResId.takeIf { it != 0 } ?: item.fakeResId,\n",
     )
     replace_once(
         popup_menu_api,
@@ -1424,7 +1501,7 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
     replace_once(
         popup_menu_api,
         "                        fakeResIdToResMap[item.fakeResId] = item.drawable\n",
-        "                        fakeResIdToResMap[item.fakeResId] = item.drawable\n"
+        "                        if (item.hostIconResId == 0) fakeResIdToResMap[item.fakeResId] = item.drawable\n"
         "                        textToResMap[item.text] = item.drawable\n",
     )
     replace_once(
@@ -1443,20 +1520,6 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
         "    private fun applyItemDrawableToRow(rowView: View) {\n"
         "        val drawable = findRowDrawable(rowView) ?: return\n"
         "        val imageView = findFirstImageView(rowView) ?: return\n"
-        "        val dm = imageView.context.resources.displayMetrics\n"
-        "        val sizePx = (24f * dm.density).roundToInt()\n"
-        "        imageView.scaleType = ImageView.ScaleType.FIT_CENTER\n"
-        "        imageView.adjustViewBounds = false\n"
-        "        val lp = imageView.layoutParams\n"
-        "        if (lp != null) {\n"
-        "            if (lp.width != sizePx || lp.height != sizePx) {\n"
-        "                lp.width = sizePx\n"
-        "                lp.height = sizePx\n"
-        "                imageView.layoutParams = lp\n"
-        "            }\n"
-        "        } else {\n"
-        "            imageView.layoutParams = ViewGroup.LayoutParams(sizePx, sizePx)\n"
-        "        }\n"
         "        imageView.setImageDrawable(drawable)\n"
         "        imageView.visibility = View.VISIBLE\n"
         "    }\n\n"
@@ -1588,6 +1651,7 @@ object WeHomeScreenModuleSettingsEntry : ApiFeature(),
 
     patch_red_packet_settings(payment_dir / "RedPacketSettings.kt")
     patch_auto_open_red_packets(payment_dir / "AutoOpenRedPackets.kt")
+    patch_payment_replies(payment_dir)
     patch_native_group_mentions(payment_dir.parent.parent / "api/core/WeMessageApi.kt")
     patch_red_packet_claim_timing(payment_dir / "AutoOpenRedPackets.kt")
     patch_display_red_packet_details(payment_dir / "DisplayRedPacketDetails.kt")

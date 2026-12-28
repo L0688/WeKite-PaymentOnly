@@ -35,9 +35,11 @@ This is a feature-registry extraction, not a complete deletion of every unrelate
 
 ## GitHub Actions 构建
 
-1. 打开仓库的 **Actions** 标签页，选择 **Build WeKite Payment Only APKs**，点击 **Run workflow**（仅支持手动 `workflow_dispatch` 触发）。
-2. `upstream_ref` 留空即使用上游 `master` 最新提交；需要复现某个版本时填入对应 commit 或 tag。
-3. 构建成功后下载 `WeKite-PaymentOnly-APKs` 产物，其中包含 standard / legacy 两个 APK 以及 `SHA256SUMS.txt`。
+向本仓库任意分支推送新提交时，工作流会自动构建一次，默认使用上游 `master` 的最新提交。仅推送标签不会触发构建。
+
+如需手动构建，打开仓库的 **Actions** 标签页，选择 **Build WeKite Payment Only APKs**，点击 **Run workflow**。`upstream_ref` 留空时使用上游 `master`，也可以指定分支、commit 或 tag。
+
+构建成功后下载 `WeKite-PaymentOnly-APKs` 产物，其中包含 standard / legacy 两个 APK 以及 `SHA256SUMS.txt`。
 
 ## Verification status
 
