@@ -1,6 +1,7 @@
 package com.github.wekite.features.items.chat
 
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
@@ -33,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -51,6 +53,7 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
     private const val DOWNLOAD_TIMEOUT_MS = 180_000L
     private const val DOWNLOAD_POLL_INTERVAL_MS = 500L
     private const val DOWNLOAD_STALL_TIMEOUT_MS = 15_000L
+    private const val DOWNLOAD_FAILURE_GRACE_MS = 3_000L
     private const val FILE_READY_TIMEOUT_MS = 3_000L
 
     private val taskCounter = AtomicLong(0L)
@@ -273,9 +276,12 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
     private fun obtainVideo(msgInfo: MessageInfo, workDir: File): String? {
         var state = WeServiceApi.videoState(msgInfo)
         val cache = File(workDir, "input.mp4")
-        if (state.complete || state.status == null || state.hasAllBytes || msgInfo.isSelfSender) {
-            readableVideo(msgInfo, state, cache)?.let { return it }
-        }
+        var paths = WeServiceApi.videoPaths(msgInfo, state)
+        var files = localFiles(paths)
+        readableVideo(files, state)?.let { return it }
+        var vfsSize = probeVfs(paths, state, cache)
+        if (vfsSize == VFS_READY) return cache.absolutePath
+        if (!isActive) return null
         if (msgInfo.isSelfSender) {
             toast("无法读取已发送的视频文件")
             return null
@@ -289,41 +295,68 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         toast("正在自动获取视频…")
         val start = SystemClock.elapsedRealtime()
         var lastProgress = start
+        var lastVfsCheck = start
+        var sizes = files.associateWith { it.length() }
         var retried = false
-        var previousFile: Pair<String, Long>? = null
         while (isActive) {
             Thread.sleep(DOWNLOAD_POLL_INTERVAL_MS)
             if (!isActive) return null
             val now = SystemClock.elapsedRealtime()
             val next = WeServiceApi.videoState(msgInfo, state.name.takeIf { state.status != null })
-            if (next.status != state.status || next.current > state.current) lastProgress = now
+            val changed = next.status != state.status || next.name != state.name || next.path != state.path
+            val bytesReady = next.hasAllBytes && !state.hasAllBytes
+            if (changed || next.current > state.current) lastProgress = now
+            if (changed || bytesReady) {
+                paths = WeServiceApi.videoPaths(msgInfo, next)
+                files = localFiles(paths)
+            }
             state = next
-            if (state.complete || state.status == null || state.hasAllBytes) {
-                val path = readableVideo(msgInfo, state, cache)
-                if (path != null) {
-                    if (state.complete) return path
-                    val snapshot = path to File(path).length()
-                    if (snapshot == previousFile) return path
-                    previousFile = snapshot
-                    lastProgress = now
-                } else {
-                    previousFile = null
+            // WeChat may write the file without updating the video record until the download ends.
+            val currentSizes = files.associateWith { it.length() }
+            if (currentSizes.any { (file, size) -> size > (sizes[file] ?: 0L) }) lastProgress = now
+            sizes = currentSizes
+            readableVideo(files, state)?.let { return it }
+
+            val idle = now - lastProgress
+            val failed = (state.status == 198 || state.status == 113) && idle >= DOWNLOAD_FAILURE_GRACE_MS
+            val expired = now - start >= DOWNLOAD_TIMEOUT_MS
+            val unreadable = state.complete && idle >= FILE_READY_TIMEOUT_MS
+            val stopped = failed || expired || unreadable || idle >= DOWNLOAD_STALL_TIMEOUT_MS
+            // A VFS probe can copy the entire video. Avoid doing that on every progress tick.
+            val checkCache = (state.complete || state.hasAllBytes || state.status == null) &&
+                now - lastVfsCheck >= FILE_READY_TIMEOUT_MS
+            if (stopped || bytesReady || (changed && state.complete) || checkCache) {
+                if (!changed && !bytesReady) {
+                    paths = WeServiceApi.videoPaths(msgInfo, state)
+                    files = localFiles(paths)
+                    readableVideo(files, state)?.let { return it }
                 }
-                if (state.complete && now - lastProgress >= FILE_READY_TIMEOUT_MS) {
-                    WeLogger.w(TAG, "completed video unreadable: msg=${msgInfo.id}, size=${state.total}")
+                val previous = vfsSize
+                vfsSize = probeVfs(paths, state, cache)
+                if (vfsSize == VFS_READY) return cache.absolutePath
+                if (!isActive) return null
+                lastVfsCheck = SystemClock.elapsedRealtime()
+                if (vfsSize > previous && !expired) {
+                    lastProgress = lastVfsCheck
+                    continue
+                }
+            }
+            if (stopped) {
+                val reason = when {
+                    unreadable -> "completed video unreadable"
+                    failed -> "download failed"
+                    expired -> "download deadline"
+                    else -> "download stalled"
+                }
+                WeLogger.w(TAG, "$reason: msg=${msgInfo.id}, status=${state.status}, bytes=${state.current}/${state.total}, " +
+                    "local=${sizes.values.maxOrNull() ?: 0L}, vfs=$vfsSize, paths=${paths.size}, idle=${idle}ms, retried=$retried")
+                if (unreadable) {
                     toast("视频已下载，但无法读取视频文件")
                     return null
                 }
-            } else {
-                previousFile = null
-            }
-            val failed = state.status == 198 || state.status == 113
-            val expired = now - start >= DOWNLOAD_TIMEOUT_MS
-            if (failed || expired || now - lastProgress >= DOWNLOAD_STALL_TIMEOUT_MS) {
-                WeLogger.w(TAG, "download stopped: msg=${msgInfo.id}, status=${state.status}, bytes=${state.current}/${state.total}")
                 if (!retried && !expired && !state.complete && WeServiceApi.requestVideoDownload(msgInfo, state)) {
                     retried = true
-                    lastProgress = now
+                    lastProgress = SystemClock.elapsedRealtime()
                     continue
                 }
                 toast(if (failed) "视频获取失败，可能已过期或网络异常" else "视频获取超时，请检查网络后重试")
@@ -333,31 +366,70 @@ object VideoToVoice : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsPro
         return null
     }
 
-    private fun File.hasVideoHeader(): Boolean = runCatching {
-        inputStream().use { input ->
-            val header = ByteArray(8)
-            input.read(header) == header.size &&
-                String(header, 4, 4, Charsets.US_ASCII) in setOf("ftyp", "moov", "mdat", "free", "wide")
+    private fun localFiles(paths: List<String>): List<File> = paths.mapNotNull { path ->
+        when {
+            path.startsWith('/') -> File(path)
+            path.startsWith("file://") -> Uri.parse(path).path?.let { File(it) }
+            else -> null
         }
-    }.getOrDefault(false)
+    }.distinct()
 
-    private fun readableVideo(msgInfo: MessageInfo, state: WeServiceApi.VideoState, cache: File): String? {
-        val paths = WeServiceApi.videoPaths(msgInfo, state)
-        for (path in paths) {
-            val file = File(path)
-            if (file.isFile && file.length() >= state.total && file.hasVideoHeader()) {
-                return file.absolutePath
+    private fun File.isReadyVideo(state: WeServiceApi.VideoState): Boolean {
+        if (!isFile || length() < maxOf(8L, state.total)) return false
+        // Inspect top-level MP4 boxes without reading the payload. A fast-start MP4 can
+        // already have a readable track index while its media data is still incomplete.
+        return runCatching {
+            RandomAccessFile(this, "r").use { input ->
+                val end = input.length()
+                var index = false
+                var media = false
+                val type = ByteArray(4)
+                var offset = 0L
+                var boxes = 0
+                while (offset < end) {
+                    if (++boxes > 4096 || end - offset < 8L) return@use false
+                    input.seek(offset)
+                    val size = input.readInt().toLong() and 0xffffffffL
+                    input.readFully(type)
+                    val name = String(type, Charsets.US_ASCII)
+                    if (offset == 0L) {
+                        if (name !in setOf("ftyp", "moov", "mdat", "free", "wide")) return@use false
+                        if (state.complete) return@use true
+                    }
+                    val length = when (size) {
+                        0L -> if (state.hasAllBytes) end - offset else return@use false
+                        1L -> input.readLong()
+                        else -> size
+                    }
+                    val header = input.filePointer - offset
+                    if (length < header || length > end - offset) return@use false
+                    if (name == "moov" && length > header) index = true
+                    if (name == "mdat" && length > header) media = true
+                    offset += length
+                }
+                index && media && input.length() == end
             }
-        }
+        }.getOrDefault(false)
+    }
+
+    private fun readableVideo(files: List<File>, state: WeServiceApi.VideoState): String? =
+        files.firstOrNull { it.isReadyVideo(state) }?.absolutePath
+
+    private const val VFS_READY = -1L
+
+    private fun probeVfs(paths: List<String>, state: WeServiceApi.VideoState, cache: File): Long {
+        var largest = 0L
         for (path in paths) {
+            if (!isActive) break
             val copied = runCatching {
                 WeMessageApi.openVideoViaVfs(path)?.use { input ->
                     cache.outputStream().use { output -> input.copyTo(output) }
                 }
             }.getOrNull() ?: continue
-            if (copied >= state.total && cache.hasVideoHeader()) return cache.absolutePath
+            if (copied >= state.total && cache.isReadyVideo(state)) return VFS_READY
+            largest = maxOf(largest, copied)
         }
-        return null
+        return largest
     }
 
     private fun toast(text: String) {
